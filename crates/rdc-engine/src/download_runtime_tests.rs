@@ -65,6 +65,36 @@ async fn unknown_total_uses_provider_size_and_control_calls_reach_the_backend() 
 }
 
 #[tokio::test]
+async fn restored_bytes_contribute_to_progress_but_not_to_session_totals() {
+    let test = TestEngine::new().await.unwrap();
+    let mut backend = crate::test_download::TestDownload::new(false);
+    backend.restored = 750;
+    let backend = Arc::new(backend);
+    let transfer = Transfer::new(backend.clone(), PathBuf::new(), None, 1000, false);
+    let id = uuid::Uuid::new_v4();
+    test.engine.inner.registry.downloads.lock().unwrap().insert(
+        id,
+        Arc::new(ActiveDownload {
+            torrent_id: uuid::Uuid::new_v4(),
+            kind: DownloadClient::Internal,
+            engine: Arc::new(transfer),
+            last_bytes: AtomicU64::new(0),
+        }),
+    );
+    for done in [750, 800, 800, 1000] {
+        backend.progress.send_replace(Progress {
+            bytes_done: done,
+            bytes_total: 1000,
+            speed: 5,
+        });
+        assert_eq!(test.engine.download_stats(id).bytes_done, done);
+        assert_eq!(test.engine.session_downloaded_bytes(), done - 750);
+    }
+    test.engine.shutdown().await;
+    assert_eq!(test.engine.session_downloaded_bytes(), 250);
+}
+
+#[tokio::test]
 async fn successful_internal_completion_checks_the_expected_file_size() {
     let dir = tempfile::tempdir().expect("directory");
     let output = dir.path().join("file.bin");

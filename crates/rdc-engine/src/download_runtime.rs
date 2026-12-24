@@ -390,6 +390,9 @@ impl DownloadEngine for Transfer {
         self.shared.publish();
         self.shared.progress.subscribe()
     }
+    fn resumed_bytes(&self) -> u64 {
+        self.shared.backend.resumed_bytes()
+    }
     fn completion(&self) -> Completion {
         self.shared.completion.subscribe()
     }

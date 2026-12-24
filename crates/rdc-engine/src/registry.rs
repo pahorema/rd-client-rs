@@ -60,13 +60,14 @@ impl Registry {
 
     fn download_stats(&self, active: &ActiveDownload) -> DownloadStats {
         let progress = *active.engine.progress().borrow();
-        let previous = active
-            .last_bytes
-            .fetch_max(progress.bytes_done, Ordering::Relaxed);
-        self.session_bytes.fetch_add(
-            progress.bytes_done.saturating_sub(previous),
-            Ordering::Relaxed,
-        );
+        let received = progress
+            .bytes_done
+            .saturating_sub(active.engine.resumed_bytes());
+        let previous = active.last_bytes.fetch_max(received, Ordering::Relaxed);
+        if received > previous {
+            self.session_bytes
+                .fetch_add(received - previous, Ordering::Relaxed);
+        }
         DownloadStats {
             speed: progress.speed,
             bytes_total: progress.bytes_total,
