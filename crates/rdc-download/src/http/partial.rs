@@ -388,10 +388,19 @@ async fn blocking<T: Send + 'static>(
 fn open_or_create(path: &Path) -> io::Result<Option<File>> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
-    // Creating never follows a symlink; opening may, which `is_at` detects.
+    // Create exclusively. For a restart, refuse aliases and special files
+    // before opening, then check the locked handle again in `is_at`.
     match options.clone().create_new(true).open(path) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         created => return created.map(Some),
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(entry) if !entry.is_file() => {
+            return Err(io::Error::other("the partial path is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     }
     match options.open(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -429,7 +438,12 @@ fn lock(file: &File) -> io::Result<()> {
             io::ErrorKind::ResourceBusy,
             "another download is writing to it",
         )),
-        Ok(()) | Err(TryLockError::Error(_)) => Ok(()),
+        Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
+            tracing::warn!(%error, "Filesystem does not support locking partial downloads");
+            Ok(())
+        }
+        Err(TryLockError::Error(error)) => Err(error),
+        Ok(()) => Ok(()),
     }
 }
 
@@ -444,7 +458,8 @@ fn is_at(file: &File, path: &Path) -> bool {
 #[cfg(unix)]
 fn is_same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
+    // Reinitializing this inode truncates every other hard link to it too.
+    b.nlink() == 1 && (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
 /// Windows has no stable way to compare file ids; the lock, which it enforces, keeps others off.
@@ -705,6 +720,21 @@ mod tests {
         assert!(!partial.release(false).await);
         assert!(!target.exists());
         assert_eq!(std::fs::read(&path).expect("content"), b"someone else's");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hard_link_cannot_be_reinitialized_as_a_partial_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("library.mkv");
+        let path = dir.path().join("file.download");
+        std::fs::write(&original, b"keep").unwrap();
+        std::fs::hard_link(&original, &path).unwrap();
+        Partial::claim(&path)
+            .await
+            .expect_err("another link to the same file");
+        assert_eq!(std::fs::read(&original).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
     }
 
     #[cfg(unix)]
