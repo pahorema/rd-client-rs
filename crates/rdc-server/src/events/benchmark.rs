@@ -56,9 +56,13 @@ async fn library_updates() {
     let rows = torrents.list_incomplete().await.unwrap();
     assert_eq!(rows.len(), 20);
     let id = rows[0].torrent_id;
-    let full = super::snapshot(&fixture.engine).await.unwrap();
+    let mut reader = torrents.reader().await.unwrap();
+    let mut snapshot = super::Snapshot::default();
+    let mut last = 0;
+    snapshot.refresh(reader.poll().await.unwrap(), fixture.engine.active_stats());
+    let (_, full) = snapshot.message(&mut last, true).unwrap();
     assert_eq!(
-        serde_json::from_str::<Vec<serde_json::Value>>(&full)
+        serde_json::from_str::<Vec<serde_json::Value>>(full)
             .unwrap()
             .len(),
         ROWS
@@ -77,10 +81,15 @@ async fn library_updates() {
             if mode == "incomplete" {
                 std::hint::black_box(torrents.list_incomplete().await.unwrap());
             } else {
-                bytes += super::snapshot(&fixture.engine).await.unwrap().len();
+                snapshot.refresh(reader.poll().await.unwrap(), fixture.engine.active_stats());
+                if let Some((kind, data)) = snapshot.message(&mut last, true) {
+                    assert_eq!(kind, "patch");
+                    bytes += data.len();
+                }
             }
             *sample = start.elapsed();
         }
+        assert_eq!(bytes > 0, mode == "one_change");
         times.sort_unstable();
         println!(
             "{mode}: median={:?}, mean JSON bytes/poll={}",

@@ -340,6 +340,110 @@ async fn torrent_file_uploads_and_availability_checks() {
 }
 
 #[tokio::test]
+async fn incremental_events_send_only_changed_rows_and_resync_on_reconnect() {
+    let (fixture, router) = fixture("/base").await;
+    let torrent = fixture
+        .engine
+        .add_magnet(MAGNET, TorrentTemplate::default())
+        .await
+        .unwrap();
+    let connect = || {
+        router.clone().oneshot(request(
+            "GET",
+            "/base/Api/Events?delta=1",
+            Body::empty(),
+            None,
+        ))
+    };
+    let mut stream = connect().await.unwrap().into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(str::from_utf8(&first).unwrap().contains("event: update"));
+    fixture
+        .store
+        .torrents()
+        .update_category(torrent.torrent_id, Some("series"))
+        .await
+        .unwrap();
+    let patch = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let patch = str::from_utf8(&patch).unwrap();
+    assert!(patch.contains("event: patch"));
+    assert!(patch.contains(r#""category":"series""#));
+    let mut second = connect().await.unwrap().into_body().into_data_stream();
+    let full = tokio::time::timeout(Duration::from_secs(3), second.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let full = str::from_utf8(&full).unwrap();
+    assert!(full.contains("event: update"));
+    assert!(full.contains(r#""category":"series""#));
+}
+
+#[tokio::test]
+async fn logout_closes_an_open_delta_stream_even_when_the_list_is_idle() {
+    let (fixture, router) = fixture("").await;
+    fixture
+        .engine
+        .update_setting("General:AuthenticationType", Some("0"))
+        .await
+        .unwrap();
+    let create = request(
+        "POST",
+        "/Api/Authentication/Create",
+        Body::from(json!({"username": "stream-test", "password": "test-password-123"}).to_string()),
+        Some("application/json"),
+    );
+    let response = router.clone().oneshot(create).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let authenticated = |method, path| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = router
+        .clone()
+        .oneshot(authenticated("GET", "/Api/Events?delta=1"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut chunks = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(3), chunks.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(str::from_utf8(&first).unwrap().contains("event: update"));
+    let logout = router
+        .oneshot(authenticated("POST", "/Api/Authentication/Logout"))
+        .await
+        .unwrap();
+    assert!(logout.status().is_success());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), chunks.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn event_stream_requires_auth_and_starts_with_update() {
     let (fixture, router) = fixture("/base").await;
     let response = router
@@ -363,6 +467,12 @@ async fn event_stream_requires_auth_and_starts_with_update() {
         .update_setting("General:AuthenticationType", Some("0"))
         .await
         .expect("enable auth");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), chunks.next())
+            .await
+            .expect("existing anonymous stream closed")
+            .is_none()
+    );
     let response = router
         .clone()
         .oneshot(request("GET", "/base/Api/Events", Body::empty(), None))

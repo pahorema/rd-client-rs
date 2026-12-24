@@ -21,10 +21,10 @@ pub(crate) enum Variant {
 }
 
 /// A torrent as the web client receives it.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TorrentDto {
-    torrent_id: Uuid,
+    pub(crate) torrent_id: Uuid,
     hash: String,
     category: Option<String>,
     download_action: TorrentDownloadAction,
@@ -68,7 +68,7 @@ pub(crate) struct TorrentDto {
 }
 
 /// A provider file of a torrent.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FileDto {
     id: i64,
@@ -91,7 +91,7 @@ impl From<RemoteFile> for FileDto {
 }
 
 /// A host transfer with its file size and live statistics.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DownloadDto {
     download_id: Uuid,
@@ -145,29 +145,34 @@ impl DownloadDto {
 impl TorrentDto {
     /// Convert a persisted torrent to its UI representation without exposing internal fields.
     pub(crate) fn new(engine: &Engine, torrent: Torrent, variant: Variant) -> Self {
-        let status_text = status_text(&torrent, |id| engine.download_stats(id));
+        Self::with_stats(torrent, variant, |id| engine.download_stats(id))
+    }
+
+    pub(crate) fn with_stats(
+        torrent: Torrent,
+        variant: Variant,
+        stats: impl Fn(Uuid) -> DownloadStats,
+    ) -> Self {
         let provider_files = torrent.files();
         let files_count = provider_files.len();
         let downloads_count = torrent.downloads.len();
-        let downloads = if variant == Variant::List {
-            Vec::new()
-        } else {
-            torrent
-                .downloads
-                .into_iter()
-                .map(|download| {
-                    let stats = engine.download_stats(download.download_id);
-                    let size = file_size(&provider_files, &download);
-                    DownloadDto::new(download, size, stats)
-                })
-                .collect()
-        };
+        let sizes = (variant != Variant::List)
+            .then(|| paths::FileSizes::new(&provider_files, downloads_count));
+        let downloads = torrent
+            .downloads
+            .into_iter()
+            .map(|download| {
+                let counters = stats(download.download_id);
+                let size = sizes.as_ref().and_then(|index| index.get(&download));
+                DownloadDto::new(download, size, counters)
+            })
+            .collect();
         let files = if variant == Variant::Detail {
             provider_files.into_iter().map(FileDto::from).collect()
         } else {
             Vec::new()
         };
-        Self {
+        let mut dto = Self {
             torrent_id: torrent.torrent_id,
             hash: torrent.hash,
             category: torrent.category,
@@ -204,28 +209,35 @@ impl TorrentDto {
             rd_ended: torrent.rd_ended,
             rd_speed: torrent.rd_speed,
             rd_seeders: torrent.rd_seeders,
-            status_text,
+            status_text: String::new(),
             files_count,
             downloads_count,
             files,
             downloads,
+        };
+        dto.status_text = status_text(&dto);
+        if variant == Variant::List {
+            dto.downloads = Vec::new();
         }
+        dto
     }
-}
 
-/// Size the provider reports for the download's file: the only provider file whose path ends
-/// with the download's file name, as in [`rdc_model::paths::expected_file_size`] (which parses
-/// the file list again for every download).
-fn file_size(files: &[RemoteFile], download: &Download) -> Option<i64> {
-    let name = paths::file_name(download).filter(|name| !name.trim().is_empty())?;
-    let mut matching = files
-        .iter()
-        .filter(|file| !file.path.trim().is_empty() && file.path.ends_with(&name));
-    let file = matching.next()?;
-    if matching.next().is_some() {
-        return None;
+    /// Update progress and its human-readable summary from the same sample.
+    pub(crate) fn refresh_stats(&mut self, stats: impl Fn(Uuid) -> DownloadStats) -> bool {
+        let mut changed = false;
+        for d in &mut self.downloads {
+            let next = stats(d.download_id);
+            let counters = (next.bytes_total, next.bytes_done, next.speed);
+            if (d.bytes_total, d.bytes_done, d.speed) != counters {
+                (d.bytes_total, d.bytes_done, d.speed) = counters;
+                changed = true;
+            }
+        }
+        if changed {
+            self.status_text = status_text(self);
+        }
+        changed
     }
-    (file.bytes > 0).then_some(file.bytes)
 }
 
 /// Compute the first applicable status, prioritizing errors and active host transfers.
@@ -233,7 +245,7 @@ fn file_size(files: &[RemoteFile], download: &Download) -> Option<i64> {
     clippy::cast_precision_loss,
     reason = "UI percentages need floating-point division of byte totals"
 )]
-pub(crate) fn status_text(t: &Torrent, stats: impl Fn(Uuid) -> DownloadStats) -> String {
+fn status_text(t: &TorrentDto) -> String {
     if let Some(error) = t.error.as_deref().filter(|error| !error.trim().is_empty()) {
         return error.to_owned();
     }
@@ -249,7 +261,6 @@ pub(crate) fn status_text(t: &Torrent, stats: impl Fn(Uuid) -> DownloadStats) ->
         let (mut done, mut size, mut speed) = (0_u64, 0_u64, 0_u64);
         let (mut unpack_done, mut unpack_size) = (0_u64, 0_u64);
         for d in &t.downloads {
-            let s = stats(d.download_id);
             if d.completed.is_some() {
                 finished += 1;
             }
@@ -259,16 +270,16 @@ pub(crate) fn status_text(t: &Torrent, stats: impl Fn(Uuid) -> DownloadStats) ->
             if d.unpacking_finished.is_some() {
                 unpacked += 1;
             }
-            if d.download_started.is_some() && d.download_finished.is_none() && s.bytes_done > 0 {
+            if d.download_started.is_some() && d.download_finished.is_none() && d.bytes_done > 0 {
                 downloading += 1;
-                done = done.saturating_add(s.bytes_done);
-                size = size.saturating_add(s.bytes_total);
-                speed = speed.saturating_add(s.speed);
+                done = done.saturating_add(d.bytes_done);
+                size = size.saturating_add(d.bytes_total);
+                speed = speed.saturating_add(d.speed);
             }
-            if d.unpacking_started.is_some() && d.unpacking_finished.is_none() && s.bytes_done > 0 {
+            if d.unpacking_started.is_some() && d.unpacking_finished.is_none() && d.bytes_done > 0 {
                 unpacking += 1;
-                unpack_done = unpack_done.saturating_add(s.bytes_done);
-                unpack_size = unpack_size.saturating_add(s.bytes_total);
+                unpack_done = unpack_done.saturating_add(d.bytes_done);
+                unpack_size = unpack_size.saturating_add(d.bytes_total);
             }
             if d.unpacking_queued.is_some() && d.unpacking_started.is_none() {
                 queued_unpack += 1;
@@ -344,8 +355,15 @@ pub(crate) fn status_text(t: &Torrent, stats: impl Fn(Uuid) -> DownloadStats) ->
 }
 
 #[cfg(test)]
+mod benchmark;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status_text(t: &Torrent, stats: impl Fn(Uuid) -> DownloadStats) -> String {
+        TorrentDto::with_stats(t.clone(), Variant::Update, stats).status_text
+    }
 
     fn torrent(status: Option<TorrentStatus>) -> Torrent {
         Torrent {
@@ -449,15 +467,19 @@ mod tests {
             link: link.map(str::to_owned),
             ..Download::default()
         };
-        assert_eq!(
-            file_size(&files, &download(Some("https://cdn/x/S01E02.mkv"))),
-            Some(800)
-        );
+        let mut torrent = Torrent {
+            downloads: vec![
+                download(Some("https://cdn/x/S01E02.mkv")),
+                download(None),
+                download(Some("https://cdn/x/info.nfo")),
+            ],
+            ..Torrent::default()
+        };
+        torrent.set_files(&files);
+        let dto = TorrentDto::with_stats(torrent, Variant::Update, |_| DownloadStats::default());
         // Unknown until unrestricted, and never guessed between same-named files.
-        assert_eq!(file_size(&files, &download(None)), None);
-        assert_eq!(
-            file_size(&files, &download(Some("https://cdn/x/info.nfo"))),
-            None
-        );
+        assert_eq!(dto.downloads[0].size, Some(800));
+        assert_eq!(dto.downloads[1].size, None);
+        assert_eq!(dto.downloads[2].size, None);
     }
 }
