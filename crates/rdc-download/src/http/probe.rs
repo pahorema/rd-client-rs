@@ -130,10 +130,23 @@ fn worth_retrying(error: &TransferError) -> bool {
     }
 }
 
+fn throttled(error: &TransferError) -> bool {
+    matches!(
+        error,
+        TransferError::Status {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            ..
+        }
+    ) || !error.retry_after().is_zero()
+}
+
 async fn probe_once(context: &Context, link: &Url) -> Result<RemoteFile, TransferError> {
     let cancel = &context.cancel;
     match context.get(link, Some(FIRST_BYTE), None, cancel).await {
         Ok(response) => Ok(describe(link, &response)),
+        // A cooldown applies to the plain GET too. Hand it back to the
+        // cancellable retry loop instead of trying to bypass the range.
+        Err(error) if throttled(&error) => Err(error),
         // Some servers refuse range requests (403, 404, 416, 503…) although the file
         // downloads fine without one.
         Err(TransferError::Status { status, .. }) if !status.is_redirection() => {
@@ -145,6 +158,7 @@ async fn probe_once(context: &Context, link: &Url) -> Result<RemoteFile, Transfe
             match context.get(link, Some(FIRST_BYTE), None, cancel).await {
                 Ok(response) => Ok(describe(link, &response)),
                 Err(TransferError::Cancelled) => Err(TransferError::Cancelled),
+                Err(error) if throttled(&error) => Err(error),
                 Err(_) => Ok(plain),
             }
         }

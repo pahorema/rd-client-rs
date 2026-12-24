@@ -875,6 +875,34 @@ async fn an_expired_address_behind_a_redirect_is_asked_for_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rate_limited_probe_does_not_send_an_immediate_plain_get() {
+    let data = test_data(4096);
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = {
+        let data = Arc::clone(&data);
+        let received = Arc::clone(&received);
+        TestServer::start(move |request| {
+            let mut times = received.lock().unwrap();
+            times.push(Instant::now());
+            if times.len() == 1 {
+                return Reply::status(429).header("Retry-After", "1");
+            }
+            file_reply(&data, request, &FileOptions::default())
+        })
+        .await
+    };
+    let fast = InternalConfig {
+        timeout_ms: 100,
+        ..single_chunk()
+    };
+    let (run, outcome) = download(&server.url("/file.bin"), fast).await;
+    assert_eq!(outcome, Ok(()));
+    assert_downloaded(&run, &data);
+    let times = received.lock().unwrap();
+    assert!(times[1].saturating_duration_since(times[0]) >= Duration::from_secs(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retries_wait_as_long_as_the_server_asks() {
     let data = test_data(4096);
     let transfers = Arc::new(AtomicUsize::new(0));
