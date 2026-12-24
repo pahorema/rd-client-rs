@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::endpoint::Endpoint;
 use crate::error::DebridError;
-use crate::http::ProviderHttp;
+use crate::http::{ProviderHttp, read_text};
 use crate::json;
 use crate::provider::{AvailableFile, DebridProvider, DebridUser, ProviderConfig, RemoteTorrent};
 use crate::text_rate_limit::classify_add_error;
@@ -88,13 +88,20 @@ impl AllDebrid {
     /// since the previous call.
     ///
     /// Magnets whose status is still unknown are left out. The listing has
-    /// no file lists; refreshing a finished torrent loads them.
+    /// no file lists; refreshing a finished torrent loads them. A full sync
+    /// without a magnet list is an error, never an account without magnets.
     pub async fn list_torrents(&self) -> Result<Vec<RemoteTorrent>, DebridError> {
         let mut live = self.live.lock().await;
         let request = self
             .request(Method::POST, "magnet/status")?
             .form(&[("session", live.session), ("counter", live.counter)]);
         let update: LiveStatus = self.call(request).await?;
+        // Without a list nothing changed, unless everything was asked for.
+        if update.magnets.is_none() && (live.counter == 0 || update.fullsync == Some(true)) {
+            return Err(DebridError::InvalidResponse(
+                "AllDebrid did not return the magnet list".to_owned(),
+            ));
+        }
         live.apply(update);
         Ok(live
             .magnets
@@ -386,9 +393,18 @@ impl AllDebrid {
         &self,
         request: RequestBuilder,
     ) -> Result<T, DebridError> {
+        self.exchange(request)
+            .await
+            .map_err(|error| self.endpoint.redact(error))
+    }
+
+    async fn exchange<T: DeserializeOwned + Default>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<T, DebridError> {
         let response = self.http.send(request).await?;
         let status = response.status();
-        let text = response.text().await?;
+        let text = read_text(response).await?;
         if status == StatusCode::NO_CONTENT || (status.is_success() && text.trim().is_empty()) {
             return Ok(T::default());
         }

@@ -18,9 +18,9 @@ use serde::{Deserialize, Deserializer};
 
 use crate::endpoint::Endpoint;
 use crate::error::DebridError;
-use crate::http::{DEFAULT_RATE_LIMIT_COOLDOWN, ProviderHttp, RetryPolicy};
+use crate::http::{DEFAULT_RATE_LIMIT_COOLDOWN, ProviderHttp, RetryPolicy, read_text};
 use crate::provider::{AvailableFile, DebridProvider, DebridUser, ProviderConfig, RemoteTorrent};
-use crate::values::{base_name, excerpt, percent};
+use crate::values::{base_name, excerpt, percent, repeated_page};
 
 /// Address of the TorBox API.
 pub const DEFAULT_BASE_URL: &str = "https://api.torbox.app/v1/api/";
@@ -51,9 +51,6 @@ const TRANSIENT_ERRORS: [&str; 4] = [
 
 /// Error codes meaning the account has to wait before adding more work.
 const RATE_LIMIT_ERRORS: [&str; 2] = ["RATE_LIMIT", "ACTIVE_LIMIT"];
-
-/// Longest wait between retries of a transient TorBox error.
-const MAX_ERROR_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// How transient TorBox error codes are retried by default: five retries
 /// waiting 1, 2, 4, 8 and 16 seconds.
@@ -137,25 +134,32 @@ impl TorBox {
     /// (queued torrents have their own ids), each read page by page.
     ///
     /// A torrent page without data is a failed listing, never an account
-    /// without torrents; a queue page without data is an empty queue.
+    /// without torrents; a queue page without data is an empty queue. A page
+    /// that repeats the previous one is an error.
     pub async fn list_torrents(&self) -> Result<Vec<RemoteTorrent>, DebridError> {
         let current: Vec<TorrentInfo> = self
-            .pages(MissingPage::Failure, |offset, limit| {
-                self.request(
-                    Method::GET,
-                    "torrents/mylist",
-                    &[
-                        ("bypass_cache", "true"),
-                        ("offset", offset),
-                        ("limit", limit),
-                    ],
-                )
-            })
+            .pages(
+                MissingPage::Failure,
+                |torrent: &TorrentInfo| torrent.id,
+                |offset, limit| {
+                    self.request(
+                        Method::GET,
+                        "torrents/mylist",
+                        &[
+                            ("bypass_cache", "true"),
+                            ("offset", offset),
+                            ("limit", limit),
+                        ],
+                    )
+                },
+            )
             .await?;
         let queued: Vec<QueuedTorrent> = self
-            .pages(MissingPage::Empty, |offset, limit| {
-                self.queued_request(&[("offset", offset), ("limit", limit)])
-            })
+            .pages(
+                MissingPage::Empty,
+                |torrent: &QueuedTorrent| torrent.id,
+                |offset, limit| self.queued_request(&[("offset", offset), ("limit", limit)]),
+            )
             .await?;
         Ok(current
             .into_iter()
@@ -165,15 +169,18 @@ impl TorBox {
     }
 
     /// Every item of a listing read in pages of [`PAGE_SIZE`] until a page
-    /// that is not full; `page` builds the request for an offset and a limit
-    /// and `missing` says what a page without data means.
+    /// that is not full; `page` builds the request for an offset and a limit,
+    /// `id` identifies an item and `missing` says what a page without data
+    /// means.
     async fn pages<T: DeserializeOwned>(
         &self,
         missing: MissingPage,
+        id: fn(&T) -> i64,
         page: impl Fn(&str, &str) -> Result<RequestBuilder, DebridError> + Send + Sync,
     ) -> Result<Vec<T>, DebridError> {
         let limit = PAGE_SIZE.to_string();
         let mut items = Vec::new();
+        let mut previous_page = None;
         loop {
             let offset = items.len().to_string();
             let found: Vec<T> = match (self.call(|| page(&offset, &limit)).await?, missing) {
@@ -185,6 +192,11 @@ impl TorBox {
                     ));
                 }
             };
+            let first_id = found.first().map(id);
+            if first_id.is_some() && first_id == previous_page {
+                return Err(repeated_page("TorBox"));
+            }
+            previous_page = first_id;
             let full = found.len() >= PAGE_SIZE;
             items.extend(found);
             if !full {
@@ -481,16 +493,12 @@ impl TorBox {
                 Err(Failure::Api(error))
                     if error.is_transient() && attempt < self.error_retry.max_retries =>
                 {
-                    let delay = self
-                        .error_retry
-                        .base_delay
-                        .saturating_mul(2u32.saturating_pow(attempt))
-                        .min(MAX_ERROR_RETRY_DELAY);
+                    let delay = self.error_retry.backoff(attempt);
                     tracing::debug!(code = %error.code, attempt, ?delay, "retrying TorBox request");
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
-                Err(failure) => return Err(self.to_error(failure)),
+                Err(failure) => return Err(self.endpoint.redact(self.to_error(failure))),
             }
         }
     }
@@ -501,7 +509,7 @@ impl TorBox {
     ) -> Result<Option<T>, Failure> {
         let response = self.http.send(request).await?;
         let status = response.status();
-        let body = response.text().await.map_err(DebridError::from)?;
+        let body = read_text(response).await?;
         parse_response(status, &body)
     }
 
