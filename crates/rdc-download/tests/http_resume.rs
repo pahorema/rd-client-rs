@@ -255,6 +255,13 @@ async fn download_until_killed() {
     let (Ok(url), Ok(target)) = (std::env::var(KILLED_URL), std::env::var(KILLED_TARGET)) else {
         return;
     };
+    // Runs only in the child. Windows enforces the exclusive file lock on
+    // readers too, so signal the parent over a pipe after the first save.
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("child subscriber");
     let download = start(&url, Path::new(&target), four_chunks()).await;
     let outcome = download.completion().wait().await;
     panic!("ended before it was killed: {outcome:?}");
@@ -264,44 +271,39 @@ async fn download_until_killed() {
 async fn a_killed_download_continues_from_its_last_checkpoint() {
     let file_size = 32 * 1024 * KIB;
     let site = Site::start(file_size, Some("\"v1\"")).await;
-    let mut process = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--ignored", "--exact", "download_until_killed"])
+    let mut process = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--ignored",
+            "--nocapture",
+            "--exact",
+            "download_until_killed",
+        ])
         .env(KILLED_URL, site.server.url("/file"))
         .env(KILLED_TARGET, site.target())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .expect("start process");
-    let saved = async {
-        while !holds_checkpoint(&site.partial()) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let output = process.stdout.take().expect("child stdout");
+    tokio::time::timeout(WAIT_LIMIT, async {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+        let mut lines = BufReader::new(output).lines();
+        while let Some(line) = lines.next_line().await.expect("child output") {
+            if line.contains("HTTP checkpoint saved") {
+                process.kill().await.expect("kill and reap downloader");
+                return;
+            }
         }
-    };
-    let saved = tokio::time::timeout(WAIT_LIMIT, saved).await;
-    process.kill().expect("kill");
-    process.wait().expect("wait");
-    saved.expect("checkpoint in time");
+        panic!("child exited before its first checkpoint");
+    })
+    .await
+    .expect("checkpoint in time");
     assert!(site.partial().exists());
     assert!(!site.target().exists());
 
     site.change(|remote| remote.slow = false);
     let asked = site.complete("/file", four_chunks()).await;
     assert!(asked < file_size, "asked for {asked} bytes");
-}
-
-/// Whether the end of the file at `path` holds a saved checkpoint.
-fn holds_checkpoint(path: &Path) -> bool {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    // Only the two slot headers matter, even for a very large file.
-    [-12 * 1024, -24 * 1024].into_iter().any(|offset| {
-        let mut magic = [0; 8];
-        file.seek(SeekFrom::End(offset))
-            .and_then(|_| file.read_exact(&mut magic))
-            .is_ok()
-            && &magic == b"RDCPART1"
-    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
