@@ -35,6 +35,15 @@ export interface EventStreamOptions {
 
 const CLOSED = 2;
 
+// A valid JSON error object is not a list. Never advance the local patch base
+// if even one row is missing its identity.
+function hasTorrentIds(rows: readonly Torrent[]): boolean {
+	return (
+		Array.isArray(rows) &&
+		rows.every((row) => typeof row?.torrentId === 'string' && row.torrentId.length > 0)
+	);
+}
+
 /**
  * Subscribes to `Api/Events`. With `delta=1` the server sends the full list (`update`) when
  * the stream opens and whenever torrents are added, removed or reordered, and only the
@@ -121,6 +130,7 @@ export function connectEvents(handlers: EventHandlers, options: EventStreamOptio
 		onData<Torrent[]>(
 			'update',
 			(torrents) => {
+				if (!hasTorrentIds(torrents)) return resync();
 				synced = true;
 				handlers.update(feed.replace(torrents));
 			},
@@ -129,7 +139,7 @@ export function connectEvents(handlers: EventHandlers, options: EventStreamOptio
 		onData<Torrent[]>(
 			'patch',
 			(replacements) => {
-				const torrents = synced ? feed.patch(replacements) : null;
+				const torrents = synced && hasTorrentIds(replacements) ? feed.patch(replacements) : null;
 
 				if (torrents) {
 					handlers.update(torrents);

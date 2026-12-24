@@ -251,6 +251,8 @@ describe('incremental updates', () => {
 
 	it.each([
 		['is for an unknown torrent', '[{"torrentId":"t3"}]'],
+		['is a JSON error object', '{"message":"bad gateway"}'],
+		['contains a null row', '[null]'],
 		['is malformed', '[{"torrentId":']
 	])('reopens the stream when a patch %s', (_, data) => {
 		connect();
@@ -269,6 +271,14 @@ describe('incremental updates', () => {
 		sources[1].emit('update', full);
 		sources[1].emit('patch', patch);
 		expect(handlers.update.mock.lastCall![0][1]).toEqual({ torrentId: 't2', rdProgress: 3 });
+	});
+
+	it('does not accept an invalid full list as the base for future patches', () => {
+		connect();
+		sources[0].open();
+		sources[0].emit('update', '[{"torrentId":"t1"},{}]');
+		expect(sources[0].closed).toBe(true);
+		expect(handlers.update).not.toHaveBeenCalled();
 	});
 
 	it('does not apply a patch to the list of an earlier connection', () => {
