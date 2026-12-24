@@ -290,11 +290,17 @@ async fn a_killed_download_continues_from_its_last_checkpoint() {
 
 /// Whether the end of the file at `path` holds a saved checkpoint.
 fn holds_checkpoint(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|content| {
-        let end = content.len().saturating_sub(24 * 1024);
-        content[end..]
-            .windows(8)
-            .any(|window| window == b"RDCPART1")
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    // Only the two slot headers matter, even for a very large file.
+    [-12 * 1024, -24 * 1024].into_iter().any(|offset| {
+        let mut magic = [0; 8];
+        file.seek(SeekFrom::End(offset))
+            .and_then(|_| file.read_exact(&mut magic))
+            .is_ok()
+            && &magic == b"RDCPART1"
     })
 }
 
