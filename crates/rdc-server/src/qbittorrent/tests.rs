@@ -778,6 +778,10 @@ async fn info_filters_by_hash_and_category_keep_list_positions() {
         .unwrap()
         .clone();
     let expected = identities(json!([tv]));
+    assert_eq!(
+        identities(get("?hashes=2222222222222222222222222222222222222222").await),
+        expected
+    );
     assert_eq!(identities(get("?category=tv").await), expected);
     assert_eq!(identities(get("?category=tv&hashes=ALL").await), expected);
     let hash = tv["hash"].as_str().unwrap().to_ascii_uppercase();

@@ -6,11 +6,12 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rdc_model::{Download, Torrent};
 use sqlx::{
-    Connection, Sqlite, SqliteConnection, SqlitePool, pool::PoolConnection, sqlite::SqliteRow,
+    Connection, Row as _, Sqlite, SqliteConnection, SqlitePool, pool::PoolConnection,
+    sqlite::SqliteRow,
 };
 use uuid::Uuid;
 
@@ -86,6 +87,15 @@ fn decode_rows(rows: Vec<SqliteRow>) -> Result<Vec<Torrent>> {
     // Timestamps may have different offsets; SQL text ordering is not chronological.
     torrents.sort_by_key(|torrent| (torrent.priority.unwrap_or(NO_PRIORITY), torrent.added));
     Ok(torrents)
+}
+
+/// Global queue context for a filtered torrent list.
+#[derive(Debug, Default)]
+pub struct QueueContext {
+    /// One-based positions in the unfiltered list, in the order of the returned rows.
+    pub positions: Vec<usize>,
+    /// Category directories that a filtered result must not mistake for content.
+    pub categories: HashSet<String>,
 }
 
 /// Sort key of torrents without a priority.
@@ -224,6 +234,64 @@ impl<'store> Torrents<'store> {
         row_by_id(self.pool, torrent_id).await
     }
 
+    /// Rows of one hash and their original queue positions. Only sort keys
+    /// and categories are read for unrelated torrents, never files or links.
+    /// Legacy rows may differ in hash case or have more than one match.
+    pub async fn list_by_hash(&self, hash: &str) -> Result<(Vec<Torrent>, QueueContext)> {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            torrent_columns!(),
+            r#" FROM "Torrents" WHERE "Type" = 0 AND "Hash" = ? COLLATE NOCASE ORDER BY rowid"#
+        ))
+        .bind(hash)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut torrents = decode_rows(rows)?;
+        let mut context = QueueContext::default();
+        if !torrents.is_empty() {
+            let keys = sqlx::query(
+                r#"SELECT "Priority", "Added", "Category", "Hash" = ? COLLATE NOCASE AS "Matched"
+                   FROM "Torrents" WHERE "Type" = 0 ORDER BY rowid"#,
+            )
+            .bind(hash)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut queue = Vec::with_capacity(keys.len());
+            for key in keys {
+                let priority = row::optional_int(&key, "Priority")?.unwrap_or(NO_PRIORITY);
+                queue.push((
+                    priority,
+                    row::timestamp(&key, "Added")?,
+                    row::flag(&key, "Matched")?,
+                ));
+                if let Some(name) = key.try_get::<Option<&str>, _>("Category")?
+                    && !context.categories.contains(name)
+                {
+                    context.categories.insert(name.to_owned());
+                }
+            }
+            queue.sort_by_key(|&(priority, added, _)| (priority, added));
+            context.positions = queue
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (_, _, matched))| matched.then_some(i + 1))
+                .collect();
+            let files = sqlx::query(concat!(
+                "SELECT ", download_columns!(),
+                r#" FROM "Downloads" WHERE "TorrentId" IN
+                    (SELECT "TorrentId" FROM "Torrents" WHERE "Type" = 0 AND "Hash" = ? COLLATE NOCASE)
+                    ORDER BY rowid"#
+            ))
+            .bind(hash)
+            .fetch_all(&mut *tx)
+            .await?;
+            attach_downloads(files, &mut torrents)?;
+        }
+        tx.commit().await?;
+        Ok((torrents, context))
+    }
+
     /// The first torrent whose hash equals `hash` lower-cased, with its
     /// downloads but without its payload.
     ///
@@ -290,18 +358,14 @@ async fn list_matching(
     let mut tx = connection.begin().await?;
     let mut torrents = decode_rows(sqlx::query(torrents_sql).fetch_all(&mut *tx).await?)?;
     if !torrents.is_empty() {
-        attach_downloads(&mut tx, &mut torrents, downloads_sql).await?;
+        let rows = sqlx::query(downloads_sql).fetch_all(&mut *tx).await?;
+        attach_downloads(rows, &mut torrents)?;
     }
     tx.commit().await?;
     Ok(torrents)
 }
 
-async fn attach_downloads(
-    connection: &mut SqliteConnection,
-    torrents: &mut [Torrent],
-    sql: &'static str,
-) -> Result<()> {
-    let rows = sqlx::query(sql).fetch_all(connection).await?;
+fn attach_downloads(rows: Vec<SqliteRow>, torrents: &mut [Torrent]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }

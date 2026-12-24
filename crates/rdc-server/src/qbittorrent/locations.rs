@@ -135,6 +135,16 @@ impl<'a> Locations<'a> {
         }
     }
 
+    /// A filtered queue can omit categories that are present on disk.
+    pub(super) fn exclude_categories(&mut self, names: &HashSet<String>) {
+        self.category_directories.extend(
+            names
+                .iter()
+                .filter_map(|name| paths::safe_component(name))
+                .map(OsString::from),
+        );
+    }
+
     fn category(&self, torrent: &Torrent) -> &Category {
         &self.categories[torrent.category.as_deref().unwrap_or_default()]
     }

@@ -106,6 +106,31 @@ async fn list_orders_by_priority_then_added_instant() {
 }
 
 #[tokio::test]
+async fn single_hash_preserves_duplicate_rows_global_positions_and_categories() {
+    let (_dir, store) = temp_store().await;
+    let pool = &store.pool;
+    insert_torrent_row(pool, FIRST, "ABC", "2026-01-01 10:00:00+00:00", 0).await;
+    insert_torrent_row(pool, SECOND, "other", "2026-01-01 11:00:00+02:00", 0).await;
+    insert_torrent_row(pool, THIRD, "abc", "2026-01-01 10:00:00+00:00", 0).await;
+    insert_torrent_row(pool, FOURTH, "abc", "2026-01-01 08:00:00+00:00", 1).await;
+    insert_download_row(pool, THIRD, THIRD, "https://host/3").await;
+    store
+        .torrents()
+        .update_category(id(SECOND), Some("Films"))
+        .await
+        .unwrap();
+    let (selected, queue) = store.torrents().list_by_hash("Abc").await.unwrap();
+    assert_eq!(queue.positions, [2, 3]);
+    assert!(queue.categories.contains("Films"));
+    assert_eq!(selected[0].torrent_id, id(FIRST));
+    assert_eq!(selected[1].downloads[0].path, "https://host/3");
+    assert_eq!(
+        store.torrents().list_by_hash("missing").await.unwrap().0,
+        []
+    );
+}
+
+#[tokio::test]
 async fn list_groups_downloads_and_ignores_other_row_types() {
     let (_dir, store) = temp_store().await;
     let pool = &store.pool;

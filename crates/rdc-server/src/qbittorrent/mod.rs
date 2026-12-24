@@ -300,8 +300,9 @@ async fn protected_request(
             .to_owned()
             .into_response()),
         "torrents/info" => {
-            let query = Query {
+            let mut query = Query {
                 category: params.get("category").map(str::to_owned),
+                queue: None,
                 hashes: params
                     .get("hashes")
                     .filter(|value| !value.trim().eq_ignore_ascii_case("all"))
@@ -319,7 +320,14 @@ async fn protected_request(
                 limit: params.integer("limit")?.unwrap_or_default(),
                 offset: params.integer("offset")?.unwrap_or_default(),
             };
-            let torrents = engine.torrents().await.map_err(internal)?;
+            let torrents = if query.hashes.len() == 1 {
+                let hash = query.hashes.pop_first().expect("single hash");
+                let (matches, queue) = engine.torrents_by_hash(&hash).await.map_err(internal)?;
+                query.queue = Some(queue);
+                matches
+            } else {
+                engine.torrents().await.map_err(internal)?
+            };
             let engine = engine.clone();
             // Content paths look at the download directory, and encoding a large library
             // would hold up other requests.

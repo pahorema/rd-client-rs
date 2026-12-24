@@ -40,6 +40,14 @@ impl Engine {
         Ok(self.inner.store.torrents().list().await?)
     }
 
+    /// Local matches with their original queue positions, without contacting the provider.
+    pub async fn torrents_by_hash(
+        &self,
+        hash: &str,
+    ) -> Result<(Vec<Torrent>, rdc_store::QueueContext), EngineError> {
+        Ok(self.inner.store.torrents().list_by_hash(hash).await?)
+    }
+
     /// Category names used by local torrents, excluding configured but unused categories.
     pub async fn torrent_categories(&self) -> Result<Vec<String>, EngineError> {
         Ok(self.inner.store.torrents().categories().await?)

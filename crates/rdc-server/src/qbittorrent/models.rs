@@ -23,6 +23,8 @@ pub(super) struct Query {
     pub(super) category: Option<String>,
     /// Lower-case hashes; empty for every torrent.
     pub(super) hashes: BTreeSet<String>,
+    /// Global positions and category names when storage already filtered by hash.
+    pub(super) queue: Option<rdc_store::QueueContext>,
     /// Lower-case state filter; empty for every state.
     pub(super) filter: String,
     /// Response field to order by instead of the queue order.
@@ -338,7 +340,10 @@ pub(super) fn list(
     engine: &Engine,
     query: &Query,
 ) -> serde_json::Result<Vec<u8>> {
-    let locations = Locations::new(&engine.settings(), torrents);
+    let mut locations = Locations::new(&engine.settings(), torrents);
+    if let Some(queue) = &query.queue {
+        locations.exclude_categories(&queue.categories);
+    }
     let mut selected: Vec<_> =
         torrents
             .iter()
@@ -357,7 +362,13 @@ pub(super) fn list(
     }
     let mut infos: Vec<_> = selected
         .iter()
-        .map(|(index, torrent, status)| Info::new(torrent, status, &locations, index + 1))
+        .map(|(index, torrent, status)| {
+            let priority = query
+                .queue
+                .as_ref()
+                .map_or(index + 1, |queue| queue.positions[*index]);
+            Info::new(torrent, status, &locations, priority)
+        })
         .collect();
     if let Some(field) = &query.sort {
         infos = sorted(infos, field, query.reverse)?;
