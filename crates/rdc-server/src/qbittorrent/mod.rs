@@ -306,8 +306,7 @@ async fn protected_request(
                 hashes: params
                     .get("hashes")
                     .filter(|value| !value.trim().eq_ignore_ascii_case("all"))
-                    .map(split_hashes)
-                    .unwrap_or_default(),
+                    .map_or_else(BTreeSet::new, split_hashes),
                 filter: params
                     .get("filter")
                     .unwrap_or_default()

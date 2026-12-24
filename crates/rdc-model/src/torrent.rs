@@ -107,8 +107,7 @@ impl Torrent {
     pub fn files(&self) -> Vec<RemoteFile> {
         self.rd_files
             .as_deref()
-            .map(RemoteFile::list_from_json)
-            .unwrap_or_default()
+            .map_or_else(Vec::new, RemoteFile::list_from_json)
     }
 
     /// Replaces [`rd_files`](Self::rd_files) with the stored JSON form of

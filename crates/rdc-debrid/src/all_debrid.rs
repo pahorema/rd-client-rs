@@ -376,7 +376,7 @@ impl AllDebrid {
         if let Some(error) = entry.error.filter(ApiError::has_message) {
             return Err(error.into_error());
         }
-        Ok(entry.files.as_deref().map(flatten).unwrap_or_default())
+        Ok(entry.files.as_deref().map_or_else(Vec::new, flatten))
     }
 
     /// An authenticated request carrying the application name.
@@ -760,7 +760,7 @@ impl Magnet {
     /// epoch, so an unfinished magnet ends at 1970-01-01.
     fn to_remote(&self) -> RemoteTorrent {
         RemoteTorrent {
-            id: self.id.map(|id| id.to_string()).unwrap_or_default(),
+            id: self.id.map_or_else(String::new, |id| id.to_string()),
             filename: self.filename.clone().unwrap_or_default(),
             original_filename: self.filename.clone(),
             hash: self.hash.clone().unwrap_or_default(),

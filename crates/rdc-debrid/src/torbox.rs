@@ -690,8 +690,7 @@ impl TorrentInfo {
                     .name
                     .as_deref()
                     .and_then(|name| name.split_once('/'))
-                    .map(|(_, path)| path.to_owned())
-                    .unwrap_or_default(),
+                    .map_or_else(String::new, |(_, path)| path.to_owned()),
                 bytes: file.size.unwrap_or_default(),
                 selected: true,
                 download_link: None,
