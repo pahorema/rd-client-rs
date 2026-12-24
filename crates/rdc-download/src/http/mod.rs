@@ -12,17 +12,20 @@
 //! file while it is written, never counting data that was not flushed to disk. The partial file
 //! outlives a crash, [`detach`](DownloadEngine::detach) and failures that say nothing about the
 //! data in it (the server or the network failed, or refused the link). The next download to the
-//! same file continues it if the size and the validator (strong `ETag`, else `Last-Modified`)
-//! of the file are the same and the last bytes written match what the server sends for them; a
-//! server that names no validator must also be asked through the same link. Any other partial
-//! file is removed, as it is on cancellation and other failures.
+//! same file continues it if the size and the strong `ETag` are the same and the last bytes
+//! written match what the server sends for them; without a strong `ETag` the `Last-Modified`
+//! and the link must be the same too. Otherwise it starts over. Cancelling and other failures
+//! remove the partial file.
+//!
+//! The partial file is locked while a download uses it, and only that download removes it or
+//! moves it into place; a second download to the same file fails.
 //!
 //! # Failures
 //!
 //! Each read waits at most the configured timeout. When the server serves ranges, a chunk that
-//! fails with a passing error resumes from where it stopped, up to five times without
-//! progress, after a random exponential backoff of at most 10 s (or the server's `Retry-After`,
-//! up to a minute); its read timeout grows after each retry. A chunk that keeps failing while
+//! fails with a passing error resumes from where it stopped, up to five times in a row that
+//! bring less than 1 MiB each, after a random exponential backoff of at most 10 s (or the
+//! server's `Retry-After`, up to a minute); its read timeout grows after each retry. A chunk that keeps failing while
 //! others advance waits for one of their connections instead, as some servers limit those. A
 //! multi-connection download that fails before any byte arrived is retried once over a single
 //! connection. When the address behind a redirect refuses a request, the link is followed again.
@@ -50,9 +53,10 @@ mod rate;
 mod transfer;
 mod writer;
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -89,17 +93,28 @@ const CANCELLED: u8 = 2;
 /// in the background on the current Tokio runtime. Cancelling completes the download with
 /// [`CANCELLED_MESSAGE`] after the partial file was removed; so does detaching, but it keeps a
 /// partial file that the next download to the same path can continue.
-#[derive(Debug)]
 pub struct HttpDownload {
     shared: Arc<Shared>,
 }
 
-#[derive(Debug)]
+/// Leaves out the link, which usually carries an access token.
+impl fmt::Debug for HttpDownload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpDownload")
+            .field("file_path", &self.shared.file_path)
+            .field("progress", &*self.shared.progress.borrow())
+            .field("outcome", &self.completion().outcome())
+            .finish_non_exhaustive()
+    }
+}
+
 struct Shared {
     url: String,
     file_path: PathBuf,
     config: watch::Receiver<InternalConfig>,
     progress: watch::Sender<Progress>,
+    /// Bytes an earlier run had downloaded; set before progress counts them.
+    resumed: AtomicU64,
     completion: CompletionSender,
     cancel: CancellationToken,
     /// What to do with the partial file once cancelled.
@@ -124,6 +139,7 @@ impl HttpDownload {
                 file_path: file_path.into(),
                 config,
                 progress: watch::Sender::new(Progress::default()),
+                resumed: AtomicU64::new(0),
                 completion,
                 cancel: CancellationToken::new(),
                 stop: AtomicU8::new(RUNNING),
@@ -187,6 +203,10 @@ impl DownloadEngine for HttpDownload {
         self.shared.progress.subscribe()
     }
 
+    fn resumed_bytes(&self) -> u64 {
+        self.shared.resumed.load(Ordering::SeqCst)
+    }
+
     fn completion(&self) -> Completion {
         self.shared.completion.subscribe()
     }
@@ -198,8 +218,8 @@ impl DownloadEngine for HttpDownload {
         if !self.shared.left_partial.swap(false, Ordering::SeqCst) {
             return;
         }
-        // A download started since then may be continuing the file; it is locked in that case.
-        if let Ok(Some(partial)) = Partial::open(&partial_path(&self.shared.file_path)).await {
+        // A download started since then may be continuing the file; claiming it fails then.
+        if let Ok(partial) = Partial::claim(&partial_path(&self.shared.file_path)).await {
             Arc::new(partial).release(false).await;
         }
     }
@@ -247,10 +267,7 @@ async fn run(shared: Arc<Shared>, url: Url) {
             } else {
                 error
             };
-            tracing::debug!(
-                "Download of {} failed: {error}",
-                shared.file_path.display()
-            );
+            tracing::debug!("Download of {} failed: {error}", shared.file_path.display());
             Err(error.to_string())
         }
     };
@@ -274,48 +291,41 @@ async fn release(partial: &Arc<Partial>, stop: u8, error: &TransferError) -> boo
 
 /// Fetches the file while publishing progress and moves it into place; returns its size.
 ///
-/// `slot` holds the partial file as soon as there is one, for the caller to release when the
-/// download fails.
+/// `slot` holds the partial file once it was claimed, for the caller to release when the
+/// download fails. It is claimed before the server is asked anything: a second download to the
+/// same file fails at once instead of finding out after the first one wrote to it.
 async fn download(
     context: &Arc<Context>,
     shared: &Shared,
     url: &Url,
     slot: &mut Option<Arc<Partial>>,
 ) -> Result<u64, TransferError> {
-    let path = partial_path(&shared.file_path);
-    *slot = Partial::open(&path).await?.map(Arc::new);
+    let claimed = Partial::claim(&partial_path(&shared.file_path)).await?;
+    let partial = slot.insert(Arc::new(claimed));
     let remote = probe::probe(context, url).await?;
-    if let Some(partial) = slot.as_ref()
-        && !transfer::can_continue(context, &remote, partial).await?
-    {
-        tracing::debug!("{} does not match the remote file", path.display());
-        *slot = None;
-    }
-    let partial = if let Some(partial) = slot {
-        partial
-    } else {
+    if !transfer::can_continue(context, &remote, partial).await? {
         let chunk_count = context.config().effective_chunk_count();
-        let created = Partial::create(&path, &remote, chunk_count).await?;
-        slot.insert(Arc::new(created))
-    };
-    context.set_received(partial.received());
+        *partial = Arc::new(partial.start_over(&remote, chunk_count).await?);
+    }
+    let resumed = partial.received();
+    context.set_received(resumed);
+    shared.resumed.store(resumed, Ordering::SeqCst);
     tracing::debug!(
-        "Downloading {} ({:?} bytes, {} present, ranges: {}) in {} chunk(s)",
+        "Downloading {} ({:?} bytes, {resumed} present, ranges: {}) in {} chunk(s)",
         shared.file_path.display(),
         remote.size,
-        context.received(),
         remote.supports_ranges,
         partial.chunks().len()
     );
     let progress = &shared.progress;
     let total = remote.size.unwrap_or(0);
     progress.send_replace(Progress {
-        bytes_done: context.received(),
+        bytes_done: resumed,
         bytes_total: total,
         speed: 0,
     });
     let size = {
-        let fetch = transfer::fetch_file(context, &remote, &path, partial);
+        let fetch = transfer::fetch_file(context, &remote, partial);
         tokio::pin!(fetch);
         let mut meter = SpeedMeter::new();
         let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);

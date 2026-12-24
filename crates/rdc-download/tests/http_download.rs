@@ -764,6 +764,158 @@ async fn dropped_connection_resumes_from_the_received_offset() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunk_that_advances_may_be_dropped_any_number_of_times() {
+    let data = test_data(8 * 1024 * 1024);
+    let server = {
+        let data = Arc::clone(&data);
+        TestServer::start(move |request| {
+            let mut reply = file_reply(&data, request, &FileOptions::default());
+            reply.abort_after = Some(1_100_000);
+            reply
+        })
+        .await
+    };
+    let fast = InternalConfig {
+        timeout_ms: 100,
+        ..single_chunk()
+    };
+    let (run, outcome) = download(&server.url("/file.bin"), fast).await;
+    assert_eq!(outcome, Ok(()));
+    assert_downloaded(&run, &data);
+    assert!(server.transfer_requests().len() > 7);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_page_sent_as_success_is_not_written() {
+    let data = test_data(64 * 1024);
+    let transfers = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let data = Arc::clone(&data);
+        TestServer::start(move |request| {
+            if request.range() != Some((0, Some(0)))
+                && transfers.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                let mut page = Reply::status(200);
+                page.body = b"<html>Too many connections</html>".to_vec();
+                return page;
+            }
+            file_reply(&data, request, &FileOptions::default())
+        })
+        .await
+    };
+    let fast = InternalConfig {
+        timeout_ms: 100,
+        ..single_chunk()
+    };
+    let (run, outcome) = download(&server.url("/file.bin"), fast).await;
+    assert_eq!(outcome, Ok(()));
+    assert_downloaded(&run, &data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunk_the_server_refuses_waits_for_another_connection() {
+    let data = test_data(70 * 1024);
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let data = Arc::clone(&data);
+        // The first chunk is refused more often than one connection may retry, while the
+        // second one takes longer than all those retries.
+        TestServer::start(move |request| match request.range() {
+            Some((0, Some(end))) if end > 0 && refusals.fetch_add(1, Ordering::SeqCst) < 6 => {
+                Reply::status(503)
+            }
+            Some((start, _)) if start > 0 => {
+                let options = FileOptions {
+                    write_size: 512,
+                    write_delay: Duration::from_millis(50),
+                    ..FileOptions::default()
+                };
+                file_reply(&data, request, &options)
+            }
+            _ => file_reply(&data, request, &FileOptions::default()),
+        })
+        .await
+    };
+    let fast = InternalConfig {
+        timeout_ms: 100,
+        parallel_connections: 2,
+        ..two_chunks()
+    };
+    let (run, outcome) = download(&server.url("/file.bin"), fast).await;
+    assert_eq!(outcome, Ok(()));
+    assert_downloaded(&run, &data);
+    // Six refusals, the successful request and the other chunk.
+    assert_eq!(server.transfer_requests().len(), 8);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_address_behind_a_redirect_is_asked_for_again() {
+    let data = test_data(8192);
+    let redirects = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let data = Arc::clone(&data);
+        TestServer::start(move |request| {
+            if request.path() == "/file.bin" {
+                let address = format!("/signed/{}", redirects.fetch_add(1, Ordering::SeqCst));
+                return Reply::status(302).header("Location", &address);
+            }
+            // The first address only lives long enough for the probe.
+            if request.path() == "/signed/0" && request.range() != Some((0, Some(0))) {
+                return Reply::status(403);
+            }
+            file_reply(&data, request, &FileOptions::default())
+        })
+        .await
+    };
+    let (run, outcome) = download(&server.url("/file.bin"), two_chunks()).await;
+    assert_eq!(outcome, Ok(()));
+    assert_downloaded(&run, &data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_wait_as_long_as_the_server_asks() {
+    let data = test_data(4096);
+    let transfers = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let data = Arc::clone(&data);
+        TestServer::start(move |request| {
+            if request.range() != Some((0, Some(0)))
+                && transfers.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return Reply::status(429).header("Retry-After", "1");
+            }
+            file_reply(&data, request, &FileOptions::default())
+        })
+        .await
+    };
+    let fast = InternalConfig {
+        timeout_ms: 100,
+        ..single_chunk()
+    };
+    let started = Instant::now();
+    let (run, outcome) = download(&server.url("/file.bin"), fast).await;
+    assert_eq!(outcome, Ok(()));
+    assert_downloaded(&run, &data);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn errors_do_not_reveal_the_link() {
+    let server = TestServer::start(|_| Reply::hang_up()).await;
+    let fast = InternalConfig {
+        timeout_ms: 100,
+        ..config()
+    };
+    let (_run, outcome) = download(&server.url("/secret-token/file.bin"), fast).await;
+    let message = outcome.expect_err("server hangs up");
+    assert!(!message.contains("secret-token"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_reads_time_out_and_retry() {
     let data = test_data(32 * 1024);
     let transfers = Arc::new(AtomicUsize::new(0));

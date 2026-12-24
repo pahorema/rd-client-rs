@@ -1,7 +1,6 @@
 //! Fetching the chunks of a file into its partial file.
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,11 +27,13 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10);
 const MIN_TIMEOUT_INCREMENT: Duration = Duration::from_secs(1);
 /// Bytes fetched again to check that a partial file belongs to the remote one.
 const SAMPLE_LEN: u64 = 64 * 1024;
+/// A sample with fewer different byte values, such as padding, could come from any file.
+const MIN_DISTINCT_BYTES: usize = 16;
 
 /// Whether the data in `partial`, left by an earlier run, may continue with data of `remote`:
-/// both describe the same version of the file, and the last bytes written of the most advanced
-/// chunk are what the server sends for them now.
-pub(super) async fn can_continue(
+/// both describe the same version of the file, and the last bytes written of a chunk are what
+/// the server sends for them now.
+pub(crate) async fn can_continue(
     context: &Context,
     remote: &RemoteFile,
     partial: &Arc<Partial>,
@@ -41,21 +42,13 @@ pub(super) async fn can_continue(
         .identity()
         .zip(Identity::of(remote).as_ref())
         .is_some_and(|(saved, current)| saved.matches(current));
-    let Some((chunk, written)) = partial.chunks().max_by_key(|(_, written)| *written) else {
-        return Ok(false);
-    };
-    if !same_version || written == 0 {
+    if !same_version {
         return Ok(false);
     }
-    let end = chunk.start + written;
-    let len = written.min(SAMPLE_LEN);
-    let range = ByteRange {
-        start: end - len,
-        end: Some(end - 1),
+    let Some((range, local)) = local_sample(partial).await? else {
+        return Ok(false);
     };
-    let len = usize::try_from(len).unwrap_or(usize::MAX);
-    let local = partial.read(range.start, len).await?;
-    match fetch_sample(context, remote, range, len).await {
+    match fetch_sample(context, remote, range, local.len()).await {
         Ok(served) => Ok(served == local),
         Err(error) if error.is_transient() || matches!(error, TransferError::Cancelled) => {
             Err(error)
@@ -67,14 +60,35 @@ pub(super) async fn can_continue(
     }
 }
 
+/// The last bytes written of the most advanced chunk in which these tell files apart.
+async fn local_sample(
+    partial: &Arc<Partial>,
+) -> Result<Option<(ByteRange, Vec<u8>)>, TransferError> {
+    let mut chunks: Vec<_> = partial
+        .chunks()
+        .filter(|(_, written)| *written > 0)
+        .collect();
+    chunks.sort_by_key(|(_, written)| std::cmp::Reverse(*written));
+    for (chunk, written) in chunks {
+        let end = chunk.start + written;
+        let start = end - written.min(SAMPLE_LEN);
+        let len = usize::try_from(end - start).unwrap_or(usize::MAX);
+        let sample = partial.read(start, len).await?;
+        if sample.iter().collect::<HashSet<_>>().len() >= MIN_DISTINCT_BYTES {
+            let end = Some(end - 1);
+            return Ok(Some((ByteRange { start, end }, sample)));
+        }
+    }
+    Ok(None)
+}
+
 /// Downloads what is missing of `remote` into `partial` and returns the final size in bytes.
 ///
 /// When a multi-connection attempt fails with a passing error before any byte arrived, the
-/// whole file is fetched once more over a single connection, into a new file at `path`.
-pub(super) async fn fetch_file(
+/// whole file is fetched once more over a single connection.
+pub(crate) async fn fetch_file(
     context: &Arc<Context>,
     remote: &RemoteFile,
-    path: &Path,
     partial: &mut Arc<Partial>,
 ) -> Result<u64, TransferError> {
     let multi_connection = partial.chunks().len() > 1;
@@ -89,7 +103,7 @@ pub(super) async fn fetch_file(
             tracing::warn!(
                 "Multi-connection download failed ({error}), retrying over a single connection"
             );
-            *partial = Arc::new(Partial::create(path, remote, 1).await?);
+            *partial = Arc::new(partial.start_over(remote, 1).await?);
             fetch_chunks(context, remote, partial, Connections::Single).await?;
         }
         Err(error) => return Err(error),

@@ -385,7 +385,10 @@ mod tests {
             Err(TransferError::FileChanged)
         ));
         for wrong in [None, Some("bytes 0-99/1234"), Some("bytes */1234")] {
-            let pairs: Vec<_> = wrong.map(|range| (CONTENT_RANGE, range)).into_iter().collect();
+            let pairs: Vec<_> = wrong
+                .map(|range| (CONTENT_RANGE, range))
+                .into_iter()
+                .collect();
             assert!(matches!(
                 check(&pairs),
                 Err(TransferError::RangeMismatch { .. })

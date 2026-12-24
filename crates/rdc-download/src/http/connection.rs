@@ -12,7 +12,7 @@ use reqwest::{Client, Response, Url, redirect};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::config::InternalConfig;
+use super::config::{InternalConfig, without_credentials};
 use super::error::TransferError;
 use super::rate::Throttle;
 use crate::bind::is_local_unicast_address;
@@ -43,7 +43,6 @@ impl ByteRange {
 }
 
 /// State shared by the probe and every chunk of one download.
-#[derive(Debug)]
 pub(crate) struct Context {
     pub(crate) config: watch::Receiver<InternalConfig>,
     pub(crate) cancel: CancellationToken,
@@ -53,7 +52,6 @@ pub(crate) struct Context {
     client: Mutex<Option<CachedClient>>,
 }
 
-#[derive(Debug)]
 struct CachedClient {
     proxy: Option<String>,
     bind: Option<IpAddr>,
@@ -249,17 +247,6 @@ fn retry_after(headers: &HeaderMap) -> Duration {
         .min(MAX_RETRY_AFTER)
 }
 
-/// `proxy` without its user name and password, for messages.
-fn without_credentials(proxy: &str) -> String {
-    match proxy.rsplit_once('@') {
-        None => proxy.to_owned(),
-        Some((before, host)) => match before.split_once("://") {
-            Some((scheme, _)) => format!("{scheme}://{host}"),
-            None => host.to_owned(),
-        },
-    }
-}
-
 fn build_client(proxy: Option<&str>, bind: Option<IpAddr>) -> Result<Client, TransferError> {
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
@@ -319,16 +306,6 @@ mod tests {
     }
 
     #[test]
-    fn proxy_credentials_stay_out_of_messages() {
-        assert_eq!(
-            without_credentials("http://user:p@ss@proxy:8080"),
-            "http://proxy:8080"
-        );
-        assert_eq!(without_credentials("user:pass@proxy"), "proxy");
-        assert_eq!(without_credentials("http://proxy"), "http://proxy");
-    }
-
-    #[test]
     fn invalid_proxy_is_reported() {
         let error = build_client(Some("::not a url::"), None).expect_err("invalid proxy");
         assert!(
@@ -337,5 +314,8 @@ mod tests {
                 .starts_with("Invalid proxy server ::not a url::"),
             "{error}"
         );
+        let error = build_client(Some("http://user:hunter2@:port:"), None).expect_err("bad port");
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+        assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
     }
 }

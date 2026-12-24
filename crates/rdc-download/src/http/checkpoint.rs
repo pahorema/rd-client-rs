@@ -14,73 +14,86 @@
 
 use std::hash::{DefaultHasher, Hasher};
 
+use reqwest::header::HeaderValue;
+
 use super::config::MAX_CHUNK_COUNT;
 use super::plan::{ChunkRange, plan_chunks};
 use super::probe::RemoteFile;
 
 /// Room for one checkpoint of [`MAX_CHUNK_COUNT`] chunks, in whole pages: writing one slot
 /// never touches a page of the other one or of the data.
-pub(super) const SLOT_LEN: usize = 12 * 1024;
+pub(crate) const SLOT_LEN: usize = 12 * 1024;
 /// Length of both slots.
-pub(super) const FOOTER_LEN: u64 = 2 * SLOT_LEN as u64;
+pub(crate) const FOOTER_LEN: u64 = 2 * SLOT_LEN as u64;
 const PAGE_LEN: u64 = 4096;
 const MAGIC: u64 = u64::from_le_bytes(*b"RDCPART1");
 /// Words before the chunk positions.
-const HEADER_WORDS: usize = 6;
-/// Stands for a file served without a validator.
-const NO_VALIDATOR: u64 = 0;
+const HEADER_WORDS: usize = 7;
+/// Stands for a header the server did not send.
+const ABSENT: u64 = 0;
 
 /// What tells one version of a remote file from another.
 ///
-/// The link and the validator are kept as fingerprints: a link usually carries an access token,
-/// which has no place on disk.
+/// Links and headers are kept as fingerprints: a link usually carries an access token, which has
+/// no place on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Identity {
-    pub(super) size: u64,
+pub(crate) struct Identity {
+    pub(crate) size: u64,
     link: u64,
-    validator: u64,
+    /// The strong entity tag.
+    etag: u64,
+    last_modified: u64,
 }
 
 impl Identity {
     /// The identity of `remote`; `None` when no later run could continue its download: its size
     /// is unknown, or the server does not serve ranges.
-    pub(super) fn of(remote: &RemoteFile) -> Option<Self> {
+    pub(crate) fn of(remote: &RemoteFile) -> Option<Self> {
+        let header = |value: &Option<HeaderValue>| {
+            value
+                .as_ref()
+                .map_or(ABSENT, |value| fingerprint(value.as_bytes()))
+        };
         Some(Self {
             size: remote.size.filter(|_| remote.supports_ranges)?,
             link: fingerprint(remote.link.as_str().as_bytes()),
-            validator: remote
-                .validator()
-                .map_or(NO_VALIDATOR, |validator| fingerprint(validator.as_bytes())),
+            etag: header(&remote.etag),
+            last_modified: header(&remote.last_modified),
         })
     }
 
-    /// Whether data of `self` may continue with data of `current`: the size and the validator
-    /// are the same. Without a validator the link must be the same too.
-    pub(super) fn matches(&self, current: &Self) -> bool {
-        self.size == current.size
-            && self.validator == current.validator
-            && (self.validator != NO_VALIDATOR || self.link == current.link)
+    /// Whether `self` may be the same version of the same file as `current`. A strong entity
+    /// tag names it even behind a new link. Anything less only counts for the link it came
+    /// from: files of one set often share their size and their modification date.
+    pub(crate) fn matches(&self, current: &Self) -> bool {
+        let same_version = if self.etag == ABSENT {
+            self.link == current.link && self.last_modified == current.last_modified
+        } else {
+            true
+        };
+        self.size == current.size && self.etag == current.etag && same_version
     }
 }
 
 /// How far each chunk of a download got.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Checkpoint {
-    pub(super) generation: u64,
-    pub(super) identity: Identity,
+pub(crate) struct Checkpoint {
+    pub(crate) generation: u64,
+    pub(crate) identity: Identity,
     /// Bytes written of each chunk, from its start.
-    pub(super) positions: Vec<u64>,
+    pub(crate) positions: Vec<u64>,
 }
 
 impl Checkpoint {
     /// The bytes of the slot holding this checkpoint.
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let header: [u64; HEADER_WORDS] = [
             MAGIC,
             self.generation,
             self.identity.size,
             self.identity.link,
-            self.identity.validator,
+            self.identity.etag,
+            self.identity.last_modified,
             self.positions.len() as u64,
         ];
         let mut slot: Vec<u8> = header
@@ -93,13 +106,13 @@ impl Checkpoint {
     }
 
     /// Reads a slot; `None` when it holds no intact checkpoint.
-    pub(super) fn decode(slot: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(slot: &[u8]) -> Option<Self> {
         let (words, _) = slot.as_chunks::<8>();
         let word = |index: usize| words.get(index).map(|word| u64::from_le_bytes(*word));
         if word(0)? != MAGIC {
             return None;
         }
-        let count = word(5).filter(|count| (1..=MAX_CHUNK_COUNT).contains(count))?;
+        let count = word(6).filter(|count| (1..=MAX_CHUNK_COUNT).contains(count))?;
         let checksum_at = HEADER_WORDS + usize::try_from(count).ok()?;
         if word(checksum_at)? != fingerprint(slot.get(..checksum_at * 8)?) {
             return None;
@@ -109,14 +122,15 @@ impl Checkpoint {
             identity: Identity {
                 size: word(2)?,
                 link: word(3)?,
-                validator: word(4)?,
+                etag: word(4)?,
+                last_modified: word(5)?,
             },
             positions: (HEADER_WORDS..checksum_at).map_while(word).collect(),
         })
     }
 
     /// The chunks the positions refer to; `None` when they do not fit this version's plan.
-    pub(super) fn plan(&self) -> Option<Vec<ChunkRange>> {
+    pub(crate) fn plan(&self) -> Option<Vec<ChunkRange>> {
         let count = self.positions.len();
         let plan = plan_chunks(Some(self.identity.size), true, count as u64);
         let fits = plan.len() == count
@@ -129,7 +143,7 @@ impl Checkpoint {
 }
 
 /// Where the slots of a file of `size` bytes start; `None` for a size no file can have.
-pub(super) fn footer_start(size: u64) -> Option<u64> {
+pub(crate) fn footer_start(size: u64) -> Option<u64> {
     size.checked_next_multiple_of(PAGE_LEN)
         .filter(|start| start.checked_add(FOOTER_LEN).is_some())
 }
@@ -208,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn a_version_is_recognised_by_its_validator_or_else_by_its_link() {
+    fn only_a_strong_tag_recognises_a_file_behind_a_new_link() {
         let v1 = identity("https://a/file", Some("\"v1\""));
         assert!(v1.matches(&identity("https://b/file", Some("\"v1\""))));
         assert!(!v1.matches(&identity("https://a/file", Some("\"v2\""))));
@@ -216,6 +230,23 @@ mod tests {
         let unversioned = identity("https://a/file", None);
         assert!(unversioned.matches(&identity("https://a/file", None)));
         assert!(!unversioned.matches(&identity("https://b/file", None)));
+        let dated = |link, date| {
+            let file = RemoteFile {
+                last_modified: Some(HeaderValue::from_static(date)),
+                ..remote(link, None)
+            };
+            Identity::of(&file).expect("resumable")
+        };
+        let monday = "Mon, 07 Dec 2026 10:00:00 GMT";
+        let part1 = dated("https://a/part1.rar", monday);
+        assert!(part1.matches(&dated("https://a/part1.rar", monday)));
+        assert!(!part1.matches(&dated("https://a/part2.rar", monday)));
+        assert!(!part1.matches(&dated(
+            "https://a/part1.rar",
+            "Tue, 08 Dec 2026 10:00:00 GMT"
+        )));
+        assert!(!part1.matches(&identity("https://a/part1.rar", None)));
+        assert!(!part1.matches(&v1));
         let resized = RemoteFile {
             size: Some(10_001),
             ..remote("https://a/file", Some("\"v1\""))

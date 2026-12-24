@@ -17,7 +17,7 @@ const MIN_SPLIT_BUFFER: usize = 64 * 1024;
 
 /// Fills one buffer from the network while the previous one is written on the blocking pool.
 #[derive(Debug)]
-pub(super) struct ChunkWriter {
+pub(crate) struct ChunkWriter {
     partial: Arc<Partial>,
     chunk: usize,
     /// Where in the chunk the buffered bytes go.
@@ -33,7 +33,7 @@ pub(super) struct ChunkWriter {
 impl ChunkWriter {
     /// Continues chunk `chunk` at `position`, using about `buffer_size` bytes of memory, less
     /// when only `remaining` bytes are to come.
-    pub(super) fn new(
+    pub(crate) fn new(
         partial: Arc<Partial>,
         chunk: usize,
         position: u64,
@@ -56,7 +56,7 @@ impl ChunkWriter {
     }
 
     /// Takes the next `bytes` of the chunk; waits when the disk falls behind.
-    pub(super) async fn write(&mut self, bytes: &[u8]) -> Result<(), TransferError> {
+    pub(crate) async fn write(&mut self, bytes: &[u8]) -> Result<(), TransferError> {
         if !self.buffer.is_empty() && self.buffer.len() + bytes.len() > self.capacity {
             self.submit().await?;
         }
@@ -68,7 +68,7 @@ impl ChunkWriter {
     }
 
     /// Writes everything taken so far. Must be called before the chunk continues elsewhere.
-    pub(super) async fn finish(mut self) -> Result<(), TransferError> {
+    pub(crate) async fn finish(mut self) -> Result<(), TransferError> {
         if !self.buffer.is_empty() {
             self.submit().await?;
         }

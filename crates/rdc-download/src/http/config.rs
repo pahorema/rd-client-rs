@@ -1,11 +1,12 @@
 //! Configuration of the internal HTTP engine.
 
+use std::fmt;
 use std::time::Duration;
 
 /// Chunk count used when the configured count is `0` or negative.
 const DEFAULT_CHUNK_COUNT: u64 = 8;
 /// Most chunks a file is split into, so a huge setting cannot exhaust memory planning them.
-pub(super) const MAX_CHUNK_COUNT: u64 = 1024;
+pub(crate) const MAX_CHUNK_COUNT: u64 = 1024;
 /// Most concurrent connections of one download; each may hold a buffer of up to
 /// [`MAX_BUFFER_SIZE`].
 const MAX_PARALLEL_CONNECTIONS: usize = 16;
@@ -28,7 +29,7 @@ const MAX_BUFFER_SIZE: usize = 64 * 1024 * 1024;
 /// are normalised as documented on each field. Speed and connection limits apply to running
 /// downloads immediately; the chunk count, timeout and buffer size apply to connections opened
 /// afterwards; proxy and bind address apply to new connections.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct InternalConfig {
     /// Speed limit of one download in bytes per second, shared by its connections; `0` means
     /// unlimited.
@@ -37,7 +38,8 @@ pub struct InternalConfig {
     /// most 16.
     pub parallel_connections: i32,
     /// Number of chunks a file is split into; `0` or less means 8, at most 1024. Files that
-    /// are small, of unknown size or served without range support are fetched as one chunk.
+    /// are small, of unknown size or served without range support are fetched as one chunk. A
+    /// download continued from an earlier run keeps the chunks it was split into then.
     pub chunk_count: i32,
     /// Per-read timeout in milliseconds; `0` or less means 1000, at least 100.
     pub timeout_ms: i32,
@@ -49,6 +51,32 @@ pub struct InternalConfig {
     /// belong to an interface that is up; until it does, connecting waits and retries. A value
     /// that is not an IP address fails the download.
     pub bind_address: Option<String>,
+}
+
+/// Leaves out the user name and password of the proxy.
+impl fmt::Debug for InternalConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InternalConfig")
+            .field("max_speed", &self.max_speed)
+            .field("parallel_connections", &self.parallel_connections)
+            .field("chunk_count", &self.chunk_count)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("buffer_size", &self.buffer_size)
+            .field("proxy", &self.proxy.as_deref().map(without_credentials))
+            .field("bind_address", &self.bind_address)
+            .finish()
+    }
+}
+
+/// `proxy` without its user name and password, for messages.
+pub(crate) fn without_credentials(proxy: &str) -> String {
+    match proxy.rsplit_once('@') {
+        None => proxy.to_owned(),
+        Some((before, host)) => match before.split_once("://") {
+            Some((scheme, _)) => format!("{scheme}://{host}"),
+            None => host.to_owned(),
+        },
+    }
 }
 
 impl InternalConfig {
@@ -195,6 +223,21 @@ mod tests {
         assert_eq!(buffer(10), 4 * 1024);
         assert_eq!(buffer(4 * 1024 * 1024), 4 * 1024 * 1024);
         assert_eq!(buffer(i32::MAX), 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn proxy_credentials_stay_out_of_messages() {
+        assert_eq!(
+            without_credentials("http://user:p@ss@proxy:8080"),
+            "http://proxy:8080"
+        );
+        assert_eq!(without_credentials("user:pass@proxy"), "proxy");
+        assert_eq!(without_credentials("http://proxy"), "http://proxy");
+        let config = InternalConfig {
+            proxy: Some("http://user:hunter2@proxy:8080".to_owned()),
+            ..InternalConfig::new()
+        };
+        assert!(!format!("{config:?}").contains("hunter2"));
     }
 
     #[test]
