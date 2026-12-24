@@ -234,8 +234,14 @@ async fn dispatch(mut request: Request, next: Next, plumbing: &Plumbing) -> Resp
         };
     }
     let mut response = next.run(request).await;
-    if api && response.status() == StatusCode::UNAUTHORIZED {
-        *response.status_mut() = StatusCode::FORBIDDEN;
+    if api {
+        // Even GET responses can contain signed download links and settings.
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if response.status() == StatusCode::UNAUTHORIZED {
+            *response.status_mut() = StatusCode::FORBIDDEN;
+        }
     }
     response
 }
@@ -359,7 +365,23 @@ fn should_log(path: &str) -> bool {
 fn sensitive(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
-        "password" | "passwd" | "secret" | "apikey" | "token" | "username" | "user_name"
+        "password"
+            | "currentpassword"
+            | "passwd"
+            | "secret"
+            | "apikey"
+            | "api_key"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "passkey"
+            | "username"
+            | "user_name"
+            | "cookie"
+            | "authorization"
+            | "sid"
+            | "tr"
+            | "trackers"
     )
 }
 
@@ -375,8 +397,8 @@ fn redact_pairs(value: &str) -> String {
     output.finish()
 }
 
-/// Hides the query and password of every HTTP link in `value`, and the trackers of magnet
-/// links: private trackers put passkeys there, for example in `torrents/add` URLs.
+/// Signed download URLs and private trackers can embed credentials in any
+/// path segment. Retain the origin for diagnostics, and only the hash of magnets.
 fn redact_links(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     for piece in value.split_inclusive(char::is_whitespace) {
@@ -396,26 +418,21 @@ fn redact_link(link: &str) -> Option<url::Url> {
     let mut url = url::Url::parse(link).ok()?;
     match url.scheme() {
         "http" | "https" => {
-            if url.query().is_some() {
-                url.set_query(Some("*****"));
-            }
-            if url.password().is_some() {
-                let _ = url.set_password(Some("*****"));
-            }
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_path("/*****");
+            url.set_query(None);
+            url.set_fragment(None);
         }
         "magnet" => {
-            let pairs: Vec<(String, String)> = url
-                .query_pairs()
-                .map(|(key, value)| {
-                    let value = if key.eq_ignore_ascii_case("tr") {
-                        "*****".to_owned()
-                    } else {
-                        value.into_owned()
-                    };
-                    (key.into_owned(), value)
-                })
-                .collect();
-            url.query_pairs_mut().clear().extend_pairs(pairs);
+            let hash = url.query_pairs().find_map(|(key, value)| {
+                (key.eq_ignore_ascii_case("xt") && value.starts_with("urn:btih:"))
+                    .then(|| value.into_owned())
+            });
+            url = url::Url::parse("magnet:?").expect("valid magnet URL");
+            if let Some(hash) = hash {
+                url.query_pairs_mut().append_pair("xt", &hash);
+            }
         }
         _ => return None,
     }

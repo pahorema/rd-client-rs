@@ -1,7 +1,7 @@
 //! The symlink engine: links a file of a mounted provider drive into the download folder.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use crate::engine::{
 /// Search rounds before giving up.
 const MAX_ATTEMPTS: u64 = 10;
 /// Extensions the engine refuses: archives have to be downloaded and unpacked.
-const COMPRESSED_EXTENSIONS: [&str; 3] = [".zip", ".rar", ".tar"];
+const COMPRESSED_EXTENSIONS: [&str; 3] = ["zip", "rar", "tar"];
 /// Default wait unit between search rounds; round `n` waits `n` units.
 const DEFAULT_RETRY_STEP: Duration = Duration::from_secs(1);
 
@@ -112,29 +112,28 @@ impl SymlinkDownload {
             });
         }
         let relative = self.request.relative_path.as_str();
-        let Some(file_name) = Path::new(relative)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-        else {
+        let path = Path::new(relative);
+        if path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
             return Err(SymlinkError::NotFound);
-        };
-        let extension = Path::new(&file_name)
-            .extension()
-            .map(|extension| format!(".{}", extension.to_string_lossy()))
-            .unwrap_or_default();
-        if COMPRESSED_EXTENSIONS.contains(&extension.as_str()) {
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(SymlinkError::NotFound)?;
+        if let Some(ext) = path.extension().and_then(|s| s.to_str())
+            && COMPRESSED_EXTENSIONS
+                .iter()
+                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        {
             return Err(SymlinkError::Compressed);
         }
-        let stem = if extension.is_empty() {
-            file_name.clone()
-        } else {
-            file_name.replace(&extension, "")
-        };
-        let parent = relative
-            .strip_suffix(file_name.as_str())
-            .unwrap_or(relative)
-            .trim_end_matches(['\\', '/']);
-        let search_path = mount.join(parent);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(file_name);
         self.progress.send_replace(Progress::default());
 
         let mut found = None;
@@ -151,13 +150,14 @@ impl SymlinkDownload {
             }
         }
         if found.is_none() {
-            let candidates = candidate_directories(&mount, &search_path, &file_name, &stem);
+            let candidates =
+                candidate_directories(path.parent().unwrap_or(Path::new("")), file_name, stem);
             found = self
-                .search(&mount, search_subdirectories, &candidates, &file_name)
+                .search(&mount, search_subdirectories, &candidates, file_name)
                 .await?;
         }
         let Some(source) = found else {
-            log_mount_contents(&mount).await;
+            tracing::debug!(mount = %mount.display(), attempts = MAX_ATTEMPTS, "Mount search exhausted");
             return Err(SymlinkError::NotFound);
         };
         tracing::debug!(
@@ -165,6 +165,9 @@ impl SymlinkDownload {
             self.request.destination.display(),
             source.display()
         );
+        if self.cancel.is_cancelled() {
+            return Err(SymlinkError::Cancelled);
+        }
         match create_link(&source, &self.request.destination).await {
             Ok(()) => {
                 tracing::info!(
@@ -298,39 +301,21 @@ fn parse_mount_path(configured: &str) -> (PathBuf, bool) {
     (PathBuf::from(mount), search_subdirectories)
 }
 
-/// Directories (relative to a search root, or absolute) that may contain the file, in order:
-/// the expected directory, the names of its ancestors below the mount (deepest first), a
-/// directory named like the file, one named like the file without extension, and the root.
-fn candidate_directories(
-    mount: &Path,
-    search_path: &Path,
-    file_name: &str,
-    stem: &str,
-) -> Vec<PathBuf> {
-    let mut candidates = vec![search_path.to_owned()];
-    let mut directory = search_path.to_owned();
-    while let Some(parent) = directory.parent() {
-        let Some(name) = directory.file_name() else {
-            break;
-        };
-        candidates.push(PathBuf::from(name));
-        directory = parent.to_owned();
-        if directory == mount {
-            break;
+/// Relative candidates in search order. In wildcard mode the entire expected
+/// path must be tried below each mount child, not just its individual parts.
+fn candidate_directories(parent: &Path, file_name: &str, stem: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for path in std::iter::once(parent)
+        .chain(parent.iter().rev().map(Path::new))
+        .chain([Path::new(file_name), Path::new(stem), Path::new("")])
+    {
+        if path.components().all(|c| matches!(c, Component::Normal(_)))
+            && !candidates.iter().any(|candidate| candidate == path)
+        {
+            candidates.push(path.to_owned());
         }
     }
-    candidates.extend([
-        PathBuf::from(file_name),
-        PathBuf::from(stem),
-        PathBuf::new(),
-    ]);
-    let mut distinct: Vec<PathBuf> = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        if !distinct.contains(&candidate) {
-            distinct.push(candidate);
-        }
-    }
-    distinct
+    candidates
 }
 
 async fn find_file(root: &Path, candidates: &[PathBuf], file_name: &str) -> Option<PathBuf> {
@@ -360,43 +345,38 @@ async fn subdirectories(directory: &Path) -> Vec<PathBuf> {
     found
 }
 
-async fn log_mount_contents(mount: &Path) {
-    if !tracing::enabled!(tracing::Level::DEBUG) {
-        return;
-    }
-    let mut names = Vec::new();
-    match tokio::fs::read_dir(mount).await {
-        Ok(mut entries) => {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                names.push(entry.file_name().to_string_lossy().into_owned());
-            }
-        }
-        Err(error) => {
-            tracing::error!("Unable to list {}: {error}", mount.display());
-            return;
-        }
-    }
-    names.sort();
-    tracing::debug!(
-        "Unable to find the file in the mount. Entries of {}: {}",
-        mount.display(),
-        names.join(", ")
-    );
-}
-
-/// Replaces whatever non-directory exists at `link` with a symbolic link to `source`.
+/// Stage next to the destination, so a failed symlink or rename leaves the
+/// original file intact. Run the entire replace in one blocking operation:
+/// dropping the async caller between syscalls must not leak a temporary link.
 async fn create_link(source: &Path, link: &Path) -> io::Result<()> {
-    if let Ok(metadata) = tokio::fs::symlink_metadata(link).await
-        && !metadata.is_dir()
-    {
-        tokio::fs::remove_file(link).await?;
-    }
-    #[cfg(unix)]
-    tokio::fs::symlink(source, link).await?;
-    #[cfg(windows)]
-    tokio::fs::symlink_file(source, link).await?;
-    // The link must resolve to the source.
-    tokio::fs::metadata(link).await.map(|_| ())
+    let source = std::path::absolute(source)?;
+    let link = link.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::fs;
+
+        let parent = link
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let target = fs::canonicalize(parent)?.join(
+            link.file_name()
+                .ok_or_else(|| io::Error::other("missing link name"))?,
+        );
+        if target == fs::canonicalize(&source)? || target == source {
+            return Err(io::Error::other("source and destination coincide"));
+        }
+        let staged = parent.join(format!(".rdc-{}.tmp", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&source, &staged)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&source, &staged)?;
+        let result = fs::metadata(&staged).and_then(|_| fs::rename(&staged, &link));
+        if result.is_err() {
+            let _ = fs::remove_file(staged);
+        }
+        result
+    })
+    .await?
 }
 
 async fn is_file(path: &Path) -> bool {
@@ -441,17 +421,12 @@ mod tests {
 
     #[test]
     fn candidates_cover_expected_dir_ancestors_names_and_root() {
-        let mount = Path::new("/mnt/rd");
-        let candidates = candidate_directories(
-            mount,
-            &mount.join("Show/Season 1"),
-            "episode.mkv",
-            "episode",
-        );
+        let candidates =
+            candidate_directories(Path::new("Show/Season 1"), "episode.mkv", "episode");
         assert_eq!(
             candidates,
             vec![
-                PathBuf::from("/mnt/rd/Show/Season 1"),
+                PathBuf::from("Show/Season 1"),
                 PathBuf::from("Season 1"),
                 PathBuf::from("Show"),
                 PathBuf::from("episode.mkv"),
@@ -463,16 +438,8 @@ mod tests {
 
     #[test]
     fn candidates_are_distinct() {
-        let mount = Path::new("/mnt/rd");
-        let candidates = candidate_directories(mount, &mount.join("file"), "file", "file");
-        assert_eq!(
-            candidates,
-            vec![
-                PathBuf::from("/mnt/rd/file"),
-                PathBuf::from("file"),
-                PathBuf::new()
-            ]
-        );
+        let candidates = candidate_directories(Path::new("file"), "file", "file");
+        assert_eq!(candidates, vec![PathBuf::from("file"), PathBuf::new()]);
     }
 
     fn touch(path: &Path) {
@@ -484,7 +451,7 @@ mod tests {
     async fn file_is_found_in_the_first_matching_candidate() {
         let root = tempfile::tempdir().expect("temp dir");
         let mount = root.path();
-        let candidates = candidate_directories(mount, &mount.join("Show/Season 1"), "e.mkv", "e");
+        let candidates = candidate_directories(Path::new("Show/Season 1"), "e.mkv", "e");
         assert_eq!(find_file(mount, &candidates, "e.mkv").await, None);
         touch(&mount.join("e.mkv"));
         assert_eq!(

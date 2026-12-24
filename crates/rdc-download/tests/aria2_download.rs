@@ -48,6 +48,21 @@ fn method_of(request: &Request) -> String {
     body["method"].as_str().unwrap_or_default().to_owned()
 }
 
+/// Answers calls of `rpc` with `response` before the scripted answers.
+async fn override_call(
+    fake: &FakeAria2,
+    rpc: &'static str,
+    times: u64,
+    response: ResponseTemplate,
+) {
+    Mock::given(move |request: &Request| method_of(request) == rpc)
+        .respond_with(response)
+        .up_to_n_times(times)
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+}
+
 impl FakeAria2 {
     async fn start() -> Self {
         let server = MockServer::start().await;
@@ -198,6 +213,97 @@ async fn a_known_gid_is_adopted_without_adding() {
     assert_eq!(gid, "gid9");
     assert_eq!(fake.calls("aria2.addUri").await, Vec::<Value>::new());
     assert_eq!(fake.calls("system.multicall").await, Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_known_gid_is_kept_while_aria2_does_not_answer() {
+    let fake = FakeAria2::start().await;
+    override_call(&fake, "aria2.tellStatus", 2, ResponseTemplate::new(502)).await;
+    let request = Aria2Request {
+        gid: Some("gid9".to_owned()),
+        ..fake.request()
+    };
+    let gid = fake.engine(request).start().await.expect("start");
+    assert_eq!(gid, "gid9");
+    assert_eq!(fake.calls("aria2.addUri").await, Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_download_removed_from_aria2_is_added_again() {
+    let fake = FakeAria2::start().await;
+    // aria2 lists removed downloads until their result is forgotten.
+    FakeAria2::set(&fake.all, Some(json!([[[status("removed")]], [[]], [[]]])));
+    let removed = json!({"jsonrpc": "2.0", "id": "x", "result": status("removed")});
+    override_call(
+        &fake,
+        "aria2.tellStatus",
+        1,
+        ResponseTemplate::new(200).set_body_json(removed),
+    )
+    .await;
+    let request = Aria2Request {
+        gid: Some("gid9".to_owned()),
+        ..fake.request()
+    };
+    let gid = fake.engine(request).start().await.expect("start");
+    assert_eq!(gid, "gid1");
+    assert_eq!(fake.calls("aria2.addUri").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_link_only_a_removed_download_has_is_not_refused() {
+    let fake = FakeAria2::start().await;
+    FakeAria2::set(&fake.all, Some(json!([[[status("removed")]], [[]], [[]]])));
+    let gid = fake.engine(fake.request()).start().await.expect("start");
+    assert_eq!(gid, "gid1");
+}
+
+#[tokio::test]
+async fn a_refused_secret_fails_the_start_at_once() {
+    let fake = FakeAria2::start().await;
+    let refused = ResponseTemplate::new(400).set_body_json(
+        json!({"jsonrpc": "2.0", "id": "x", "error": {"code": 1, "message": "Unauthorized"}}),
+    );
+    override_call(&fake, "system.multicall", 10, refused).await;
+    let error = fake
+        .engine(fake.request())
+        .start()
+        .await
+        .expect_err("refused");
+    assert_eq!(error.message(), "aria2 error 1: Unauthorized");
+    assert_eq!(fake.calls("system.multicall").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_start_keeps_the_earlier_download() {
+    let fake = FakeAria2::start().await;
+    override_call(&fake, "aria2.tellStatus", 100, ResponseTemplate::new(502)).await;
+    let request = Aria2Request {
+        gid: Some("gid9".to_owned()),
+        ..fake.request()
+    };
+    let engine = fake.engine(request);
+    engine.start().await.expect_err("aria2 does not answer");
+    // The runner cancels a transfer whose start failed.
+    engine.cancel().await;
+    assert_eq!(fake.calls("aria2.forceRemove").await, Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_failed_start_removes_the_download_it_added() {
+    let fake = FakeAria2::start().await;
+    override_call(&fake, "aria2.tellStatus", 100, ResponseTemplate::new(502)).await;
+    let error = fake
+        .engine(fake.request())
+        .start()
+        .await
+        .expect_err("never verified");
+    assert!(error.message().contains("502"), "{error}");
+    assert_eq!(fake.calls("aria2.addUri").await.len(), 1);
+    assert_eq!(
+        fake.calls("aria2.forceRemove").await,
+        vec![json!(["token:secret", "gid1"])]
+    );
 }
 
 #[tokio::test]
@@ -435,6 +541,69 @@ async fn cancel_removes_the_download_even_when_aria2_fails() {
 }
 
 #[tokio::test]
+async fn cancel_while_adding_removes_the_new_download() {
+    let fake = FakeAria2::start().await;
+    let added = ResponseTemplate::new(200)
+        .set_body_json(json!({"jsonrpc": "2.0", "id": "x", "result": "gid1"}))
+        .set_delay(Duration::from_millis(300));
+    override_call(&fake, "aria2.addUri", 1, added).await;
+    let engine = Arc::new(fake.engine(fake.request()));
+    let starting = Arc::clone(&engine);
+    let start = tokio::spawn(async move { starting.start().await });
+    while fake.calls("aria2.addUri").await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    engine.cancel().await;
+    let error = start.await.expect("task").expect_err("cancelled");
+    assert_eq!(error.message(), CANCELLED_MESSAGE);
+    assert_eq!(
+        fake.calls("aria2.forceRemove").await,
+        vec![json!(["token:secret", "gid1"])]
+    );
+}
+
+#[tokio::test]
+async fn cancel_does_not_wait_for_an_unanswered_lookup() {
+    let fake = FakeAria2::start().await;
+    let late = ResponseTemplate::new(200).set_delay(Duration::from_secs(8));
+    override_call(&fake, "system.multicall", 10, late).await;
+    let engine = Arc::new(fake.engine(fake.request()));
+    let starting = Arc::clone(&engine);
+    let start = tokio::spawn(async move { starting.start().await });
+    while fake.calls("system.multicall").await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    engine.cancel().await;
+    let error = tokio::time::timeout(Duration::from_secs(4), start)
+        .await
+        .expect("the start ends with the cancel")
+        .expect("task")
+        .expect_err("cancelled");
+    assert_eq!(error.message(), CANCELLED_MESSAGE);
+}
+
+#[tokio::test]
+async fn a_finished_download_stays_in_aria2_until_its_file_is_found() {
+    let fake = FakeAria2::start().await;
+    let engine = fake
+        .engine(fake.request())
+        .with_retry_step(Duration::from_secs(5));
+    engine.start().await.expect("start");
+    let mut complete = status("complete");
+    complete["completedLength"] = json!("100");
+    FakeAria2::set(&fake.status, Some(complete));
+    let mut progress = engine.progress();
+    tokio::time::timeout(WAIT_LIMIT, progress.wait_for(|p| p.bytes_done == 100))
+        .await
+        .expect("finished in time")
+        .expect("channel open");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Shut down now, the next run must still find the download.
+    engine.detach().await;
+    assert_eq!(fake.calls("aria2.forceRemove").await, Vec::<Value>::new());
+}
+
+#[tokio::test]
 async fn detach_stops_following_but_leaves_the_download_in_aria2() {
     let fake = FakeAria2::start().await;
     let engine = fake.engine(fake.request());
@@ -471,6 +640,22 @@ async fn detach_while_adding_leaves_what_aria2_holds() {
     let error = start.await.expect("task").expect_err("detached");
     assert_eq!(error.message(), DETACHED_MESSAGE);
     assert_eq!(fake.calls("aria2.forceRemove").await, Vec::<Value>::new());
+}
+
+#[test]
+fn debug_output_hides_the_link_and_credentials() {
+    let request = Aria2Request {
+        url: "https://dl.example/d/hunter2/file.mkv?token=hunter2".to_owned(),
+        ..Aria2Request::default()
+    };
+    let config = Aria2Config {
+        url: "http://proxy:hunter2@aria2:6800/jsonrpc".to_owned(),
+        secret: Some("hunter2".to_owned()),
+        download_path: None,
+    };
+    let debug = format!("{:?}", Aria2Download::new(request, config));
+    assert!(!debug.contains("hunter2"), "{debug}");
+    assert!(debug.contains("https://dl.example/"), "{debug}");
 }
 
 #[tokio::test]

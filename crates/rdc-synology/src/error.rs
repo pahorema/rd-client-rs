@@ -1,8 +1,9 @@
 //! Errors returned by the DSM client.
 
 use std::fmt;
+use std::ops::RangeInclusive;
 
-use crate::api::TASK_API;
+use crate::api::{AUTH_API, TASK_API};
 use crate::codes;
 
 /// DSM error codes meaning the session is gone: 106 (timeout), 107 (interrupted by a
@@ -11,6 +12,13 @@ pub const SESSION_ERROR_CODES: [i64; 3] = [106, 107, 119];
 
 /// Task API codes for a task id that does not exist; see [`Error::is_task_not_found`].
 const TASK_NOT_FOUND_CODES: [i64; 2] = [404, 544];
+
+/// DSM error codes meaning the network is unstable or the system is busy.
+const BUSY_CODES: [i64; 5] = [109, 110, 111, 117, 118];
+
+/// Codes with which `SYNO.API.Auth` refuses an account, its password or this host (wrong
+/// password, disabled account, 2-step verification, blocked address, expired password).
+const LOGIN_REFUSED_CODES: RangeInclusive<i64> = 400..=410;
 
 /// Failure of a DSM Web API call.
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +41,9 @@ pub enum Error {
     /// DSM answered with an HTTP status other than 200.
     #[error("received unexpected response status {0}")]
     UnexpectedStatus(u16),
+    /// The response body is longer than any DSM answer.
+    #[error("the response from Synology is too long")]
+    TooLong,
     /// DSM answered `success: false`.
     #[error(transparent)]
     Api(#[from] ApiError),
@@ -42,7 +53,8 @@ pub enum Error {
         /// Parse failure.
         #[source]
         source: serde_json::Error,
-        /// Raw response body.
+        /// Start of the response body (at most 300 characters); withheld when it may hold a
+        /// session id.
         body: String,
     },
     /// A task lookup answered successfully but without the task.
@@ -66,6 +78,17 @@ impl Error {
             .is_some_and(|code| SESSION_ERROR_CODES.contains(&code))
     }
 
+    /// Whether asking again later can succeed without any change: the request or its answer
+    /// got lost, something other than the API answered (a proxy, a starting DSM), or DSM
+    /// reported that it is busy.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::UnexpectedStatus(_) | Self::Decode { .. } => true,
+            Self::Api(error) => BUSY_CODES.contains(&error.code),
+            _ => false,
+        }
+    }
+
     /// Whether the task asked for does not exist (or belongs to another account): DSM
     /// answered without it ([`Error::TaskNotFound`]), or the task API rejected its id with
     /// code 404 ("Invalid task id") or the undocumented 544 that DSM 7 returns for task ids
@@ -76,6 +99,14 @@ impl Error {
             Self::Api(error) => error.api == TASK_API && TASK_NOT_FOUND_CODES.contains(&error.code),
             _ => false,
         }
+    }
+}
+
+impl ApiError {
+    /// Whether DSM refused the login itself, so that repeating it cannot succeed before the
+    /// account changes, and too many repetitions get this host blocked.
+    pub(crate) fn is_login_refused(&self) -> bool {
+        self.api == AUTH_API && LOGIN_REFUSED_CODES.contains(&self.code)
     }
 }
 
@@ -191,6 +222,24 @@ mod tests {
         assert!(!api.is_session_error());
         assert!(!status.is_session_error());
         assert_eq!(status.api_code(), None);
+    }
+
+    #[test]
+    fn only_lost_or_postponed_answers_are_transient() {
+        let api = |code| Error::from(ApiError::new(TASK_API, "get", 1, code));
+
+        for error in [api(109), api(117), Error::UnexpectedStatus(502)] {
+            assert!(error.is_transient(), "{error}");
+        }
+        for error in [
+            api(105),
+            api(119),
+            api(404),
+            Error::TaskNotFound("dbid_1".to_owned()),
+            Error::InvalidArgument("missing"),
+        ] {
+            assert!(!error.is_transient(), "{error}");
+        }
     }
 
     #[test]

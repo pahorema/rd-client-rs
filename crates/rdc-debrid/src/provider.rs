@@ -1,5 +1,6 @@
 //! The provider abstraction every debrid service implements.
 
+use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -71,7 +72,7 @@ pub struct AvailableFile {
 }
 
 /// Settings a provider needs to talk to its API.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProviderConfig {
     /// API key or token of the account.
     pub api_key: String,
@@ -84,12 +85,23 @@ pub struct ProviderConfig {
     pub prefer_zipped_downloads: bool,
 }
 
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("api_key", &"<redacted>")
+            .field("api_hostname", &self.api_hostname)
+            .field("timeout", &self.timeout)
+            .field("prefer_zipped_downloads", &self.prefer_zipped_downloads)
+            .finish()
+    }
+}
+
 /// Operations rd-client performs against a debrid service.
 ///
 /// Implementations are long-lived (one per configured provider) and may keep
 /// state between calls, such as incremental listing cursors.
 #[async_trait]
-pub trait DebridProvider: Send + Sync + std::fmt::Debug {
+pub trait DebridProvider: Send + Sync + fmt::Debug {
     /// Which provider this is.
     fn kind(&self) -> Provider;
 
@@ -158,5 +170,24 @@ pub trait DebridProvider: Send + Sync + std::fmt::Debug {
     /// download speed; `None` when the provider publishes no such file.
     async fn speed_test_url(&self) -> Result<Option<String>, DebridError> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_redacts_the_api_key() {
+        let config = ProviderConfig {
+            api_key: "hunter2".to_owned(),
+            api_hostname: None,
+            timeout: Duration::from_secs(1),
+            prefer_zipped_downloads: false,
+        };
+
+        let debug = format!("{config:?}");
+
+        assert!(!debug.contains("hunter2"), "{debug}");
     }
 }

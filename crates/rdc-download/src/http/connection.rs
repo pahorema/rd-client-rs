@@ -5,12 +5,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, HeaderValue, IF_RANGE, RANGE};
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, HeaderMap, HeaderValue, IF_RANGE, RANGE, RETRY_AFTER,
+};
 use reqwest::{Client, Response, Url, redirect};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::config::InternalConfig;
+use super::config::{InternalConfig, without_credentials};
 use super::error::TransferError;
 use super::rate::Throttle;
 use crate::bind::is_local_unicast_address;
@@ -21,6 +23,8 @@ const USER_AGENT: &str = concat!("rd-client/", env!("CARGO_PKG_VERSION"));
 const MAX_REDIRECTS: usize = 50;
 /// Wait between attempts to connect through the bind address.
 const BIND_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Longest wait a server's `Retry-After` is followed for.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// An inclusive byte range to request; `end: None` reads to the end of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +43,6 @@ impl ByteRange {
 }
 
 /// State shared by the probe and every chunk of one download.
-#[derive(Debug)]
 pub(crate) struct Context {
     pub(crate) config: watch::Receiver<InternalConfig>,
     pub(crate) cancel: CancellationToken,
@@ -49,7 +52,6 @@ pub(crate) struct Context {
     client: Mutex<Option<CachedClient>>,
 }
 
-#[derive(Debug)]
 struct CachedClient {
     proxy: Option<String>,
     bind: Option<IpAddr>,
@@ -86,8 +88,8 @@ impl Context {
         self.received.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    pub(crate) fn reset_received(&self) {
-        self.received.store(0, Ordering::Relaxed);
+    pub(crate) fn set_received(&self, bytes: u64) {
+        self.received.store(bytes, Ordering::Relaxed);
     }
 
     /// Runs `future` unless `cancel` fires first.
@@ -107,6 +109,19 @@ impl Context {
         duration: Duration,
     ) -> Result<(), TransferError> {
         Self::cancellable(cancel, tokio::time::sleep(duration)).await
+    }
+
+    /// Waits up to `limit` for the next bytes of `response`; `None` once it ended.
+    pub(crate) async fn next_bytes(
+        response: &mut Response,
+        limit: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Option<impl AsRef<[u8]>>, TransferError> {
+        let read = tokio::time::timeout(limit, response.chunk());
+        match Self::cancellable(cancel, read).await? {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(TransferError::ReadTimeout(limit)),
+        }
     }
 
     /// Waits until the download is not paused.
@@ -163,12 +178,18 @@ impl Context {
             };
             match result {
                 Ok(response) if response.status().is_success() => return Ok(response),
-                Ok(response) => return Err(TransferError::Status(response.status())),
+                Ok(response) => {
+                    return Err(TransferError::Status {
+                        status: response.status(),
+                        retry_after: retry_after(response.headers()),
+                    });
+                }
                 Err(error) if config.bind_address.is_some() && error.is_connect() => {
+                    let error = TransferError::from(error);
                     tracing::warn!("Unable to connect through the bind address, retrying: {error}");
                     Self::sleep(cancel, BIND_RETRY_DELAY).await?;
                 }
-                Err(error) => return Err(TransferError::Http(error)),
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -216,6 +237,16 @@ impl Context {
     }
 }
 
+/// The seconds a `Retry-After` header names, within reason; the date form is not followed.
+fn retry_after(headers: &HeaderMap) -> Duration {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+        .map_or(Duration::ZERO, Duration::from_secs)
+        .min(MAX_RETRY_AFTER)
+}
+
 fn build_client(proxy: Option<&str>, bind: Option<IpAddr>) -> Result<Client, TransferError> {
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
@@ -224,15 +255,15 @@ fn build_client(proxy: Option<&str>, bind: Option<IpAddr>) -> Result<Client, Tra
         .local_address(bind);
     builder = match proxy {
         Some(proxy) => {
-            let proxy_error = |error| TransferError::Proxy {
-                proxy: proxy.to_owned(),
-                error,
+            let proxy_error = |error: reqwest::Error| TransferError::Proxy {
+                proxy: without_credentials(proxy),
+                error: error.without_url(),
             };
             builder.proxy(reqwest::Proxy::all(proxy).map_err(proxy_error)?)
         }
         None => builder.no_proxy(),
     };
-    builder.build().map_err(TransferError::Http)
+    Ok(builder.build()?)
 }
 
 #[cfg(test)]
@@ -262,6 +293,19 @@ mod tests {
     }
 
     #[test]
+    fn retry_after_is_followed_in_seconds_and_within_reason() {
+        let wait = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
+            retry_after(&headers)
+        };
+        assert_eq!(wait("7"), Duration::from_secs(7));
+        assert_eq!(wait("86400"), MAX_RETRY_AFTER);
+        assert_eq!(wait("Wed, 21 Oct 2015 07:28:00 GMT"), Duration::ZERO);
+        assert_eq!(retry_after(&HeaderMap::new()), Duration::ZERO);
+    }
+
+    #[test]
     fn invalid_proxy_is_reported() {
         let error = build_client(Some("::not a url::"), None).expect_err("invalid proxy");
         assert!(
@@ -270,5 +314,8 @@ mod tests {
                 .starts_with("Invalid proxy server ::not a url::"),
             "{error}"
         );
+        let error = build_client(Some("http://user:hunter2@:port:"), None).expect_err("bad port");
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+        assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
     }
 }

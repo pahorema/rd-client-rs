@@ -1,10 +1,10 @@
 //! Provider state refresh, account imports and provider-id reconciliation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use jiff::Timestamp;
 use rdc_debrid::{RemoteTorrent, is_spool_id};
-use rdc_model::{Provider, Torrent, TorrentStatus};
+use rdc_model::{Provider, Torrent, TorrentStatus, settings::Settings};
 use rdc_store::NewTorrent;
 
 use crate::{DeleteOptions, Engine, EngineError, TorrentTemplate};
@@ -42,61 +42,97 @@ impl Engine {
     ///
     /// Imports use the current provider defaults and do not contain a retry
     /// payload. Queued and provider-finished torrents are never auto-deleted.
+    /// Shutdown ends the synchronization between two torrents.
     ///
     /// # Errors
     ///
     /// Returns listing, persistence and deletion errors. Refresh errors are
-    /// logged and ignored unless they request a provider cooldown.
+    /// logged and ignored unless they request a provider cooldown; so are local
+    /// files of a removed torrent that cannot be deleted.
     pub async fn sync_provider(&self) -> Result<(), EngineError> {
         let _guard = self.inner.provider_lock.lock().await;
         let settings = self.settings();
         let provider = self.provider();
-        let mut torrents = self.inner.store.torrents().list().await?;
-        let remote_torrents = provider
-            .list_torrents()
-            .await
-            .inspect_err(|error| self.record_provider_error(error))?;
-        let mut by_id: HashMap<String, usize> = torrents
-            .iter()
-            .enumerate()
-            .filter_map(|(index, torrent)| {
-                torrent
-                    .rd_id
-                    .as_ref()
-                    .filter(|id| !id.trim().is_empty())
-                    .map(|id| (id.clone(), index))
-            })
-            .collect();
+        let mut torrents = self.inner.store.torrents().list_rows().await?;
+        // Nothing has to be stored after a listing, so shutdown does not wait for one.
+        let remote_torrents = tokio::select! {
+            biased;
+            () = self.inner.cancel.cancelled() => return Ok(()),
+            listing = provider.list_torrents() => {
+                listing.inspect_err(|error| self.record_provider_error(error))?
+            }
+        };
 
-        for remote in &remote_torrents {
-            let index = if let Some(&index) = by_id.get(&remote.id) {
+        let known = locate(&torrents, &remote_torrents);
+        let mut unknown = Vec::new();
+        for (remote, index) in remote_torrents.iter().zip(known) {
+            if self.stopping() {
+                return Ok(());
+            }
+            match index {
+                Some(index) => {
+                    self.refresh_torrent(&mut torrents[index], Some(remote))
+                        .await?;
+                }
+                // Without an id an entry could never be recognized again.
+                None if remote.id.trim().is_empty() => {}
+                None => unknown.push(remote),
+            }
+        }
+        if !unknown.is_empty() {
+            self.adopt_unknown(&settings, provider.kind(), &mut torrents, unknown)
+                .await?;
+        }
+
+        if settings.provider.auto_delete {
+            self.delete_missing(&torrents, &remote_torrents).await?;
+        }
+        Ok(())
+    }
+
+    /// Links listed torrents no local torrent has the id of to the ones they replace, or
+    /// imports them when enabled.
+    async fn adopt_unknown(
+        &self,
+        settings: &Settings,
+        kind: Provider,
+        torrents: &mut Vec<Torrent>,
+        unknown: Vec<&RemoteTorrent>,
+    ) -> Result<(), EngineError> {
+        let mut provisional = Provisional::index(torrents, kind);
+        let template = settings.provider.auto_import.then(|| {
+            TorrentTemplate::from_defaults(
+                &settings.provider.default,
+                settings.download_client.client,
+            )
+            .into_torrent()
+        });
+        // A provider may list an id twice.
+        let mut adopted: HashMap<&str, usize> = HashMap::new();
+        for remote in unknown {
+            if self.stopping() {
+                return Ok(());
+            }
+            let index = if let Some(&index) = adopted.get(remote.id.as_str()) {
                 index
-            } else if let Some(index) = migration_candidate(&torrents, remote, provider.kind()) {
+            } else if let Some(index) = provisional.take(torrents, remote) {
                 let torrent = &mut torrents[index];
                 self.inner
                     .store
                     .torrents()
                     .update_rd_id(torrent.torrent_id, &remote.id)
                     .await?;
-                if let Some(old_id) = torrent.rd_id.replace(remote.id.clone()) {
-                    by_id.remove(&old_id);
-                }
-                torrent.client_kind = Some(provider.kind());
+                torrent.rd_id = Some(remote.id.clone());
+                torrent.client_kind = Some(kind);
                 self.inner.store.torrents().update_rd_data(torrent).await?;
-                by_id.insert(remote.id.clone(), index);
                 tracing::info!(
                     torrent_id = %torrent.torrent_id,
                     provider_id = %remote.id,
-                    provider = ?provider.kind(),
+                    provider = ?kind,
                     "reconciled provider torrent id"
                 );
                 index
-            } else if settings.provider.auto_import {
-                let template = TorrentTemplate::from_defaults(
-                    &settings.provider.default,
-                    settings.download_client.client,
-                )
-                .into_torrent();
+            } else if let Some(template) = &template {
                 let torrent = self
                     .inner
                     .store
@@ -107,89 +143,159 @@ impl Engine {
                         payload: None,
                         is_file: false,
                         download_client: settings.download_client.client,
-                        template: &template,
+                        template,
                     })
                     .await?;
-                let index = torrents.len();
                 torrents.push(torrent);
-                by_id.insert(remote.id.clone(), index);
-                index
+                torrents.len() - 1
             } else {
                 continue;
             };
+            adopted.insert(&remote.id, index);
             self.refresh_torrent(&mut torrents[index], Some(remote))
                 .await?;
         }
+        Ok(())
+    }
 
-        // The shared deletion implementation must not reacquire our lock.
-        if settings.provider.auto_delete {
-            let remote_ids: HashSet<&str> = remote_torrents
-                .iter()
-                .map(|remote| remote.id.as_str())
-                .collect();
-            for torrent in torrents {
-                if !matches!(
-                    torrent.rd_status,
-                    Some(TorrentStatus::Queued | TorrentStatus::Finished)
-                ) && torrent
-                    .rd_id
-                    .as_deref()
-                    .is_none_or(|id| !remote_ids.contains(id))
-                {
-                    self.delete_locked(
-                        torrent.torrent_id,
-                        DeleteOptions {
-                            data: true,
-                            provider: false,
-                            local_files: true,
-                        },
-                    )
-                    .await?;
+    /// Deletes the torrents the provider no longer lists; the caller holds the provider lock.
+    async fn delete_missing(
+        &self,
+        torrents: &[Torrent],
+        remote_torrents: &[RemoteTorrent],
+    ) -> Result<(), EngineError> {
+        let listed: HashSet<&str> = remote_torrents
+            .iter()
+            .map(|remote| remote.id.as_str())
+            .collect();
+        for torrent in torrents {
+            if self.stopping() {
+                return Ok(());
+            }
+            if matches!(
+                torrent.rd_status,
+                Some(TorrentStatus::Queued | TorrentStatus::Finished)
+            ) || torrent
+                .rd_id
+                .as_deref()
+                .is_some_and(|id| listed.contains(id))
+            {
+                continue;
+            }
+            let options = DeleteOptions {
+                data: true,
+                provider: false,
+                local_files: true,
+            };
+            match self.delete_locked(torrent.torrent_id, options).await {
+                Ok(()) => {}
+                // The rows are gone by then, so this torrent is not tried again.
+                Err(EngineError::Io(error)) => {
+                    tracing::warn!(
+                        torrent_id = %torrent.torrent_id,
+                        %error,
+                        "unable to remove the files of a torrent missing at the provider"
+                    );
                 }
+                Err(error) => return Err(error),
             }
         }
         Ok(())
     }
 }
 
-fn migration_candidate(
-    torrents: &[Torrent],
-    remote: &RemoteTorrent,
+/// The index of the local torrent with the id of each listed torrent; the last one wins.
+fn locate(torrents: &[Torrent], remote_torrents: &[RemoteTorrent]) -> Vec<Option<usize>> {
+    let by_id: HashMap<&str, usize> = torrents
+        .iter()
+        .enumerate()
+        .filter_map(|(index, torrent)| {
+            let id = torrent.rd_id.as_deref()?;
+            (!id.trim().is_empty()).then_some((id, index))
+        })
+        .collect();
+    remote_torrents
+        .iter()
+        .map(|remote| by_id.get(remote.id.as_str()).copied())
+        .collect()
+}
+
+/// Local torrents stored with a provisional provider id that their listing entry replaces.
+///
+/// `TorBox` torrents added by hash are recognized by that hash. HIGHWAY transfers added with a
+/// spool id are recognized by their name, compared without regard to case.
+struct Provisional {
     kind: Provider,
-) -> Option<usize> {
-    match kind {
-        Provider::TorBox if !remote.id.trim().is_empty() && !remote.hash.trim().is_empty() => {
-            torrents.iter().position(|torrent| {
-                torrent
-                    .client_kind
-                    .is_none_or(|kind| kind == Provider::TorBox)
-                    && !torrent.hash.trim().is_empty()
-                    && torrent.hash.eq_ignore_ascii_case(&remote.hash)
-                    && torrent.rd_id.as_deref().is_some_and(|id| {
-                        !id.trim().is_empty() && id.eq_ignore_ascii_case(&torrent.hash)
-                    })
-            })
+    /// Torrent indices in queue order, by hash or name in one case.
+    by_key: HashMap<String, VecDeque<usize>>,
+}
+
+impl Provisional {
+    fn index(torrents: &[Torrent], kind: Provider) -> Self {
+        let mut by_key: HashMap<String, VecDeque<usize>> = HashMap::new();
+        for (index, torrent) in torrents.iter().enumerate() {
+            if let Some(key) = Self::key(torrent, kind) {
+                by_key.entry(key).or_default().push_back(index);
+            }
         }
-        Provider::Highway
-            if remote.id.trim().parse::<i64>().is_ok() && !remote.filename.trim().is_empty() =>
-        {
-            torrents.iter().position(|torrent| {
-                torrent
-                    .client_kind
-                    .is_none_or(|kind| kind == Provider::Highway)
-                    && torrent.rd_id.as_deref().is_some_and(is_spool_id)
-                    && torrent.rd_name.as_deref().is_some_and(|name| {
-                        let mut other = remote.filename.chars();
-                        name.chars().all(|left| {
-                            other.next().is_some_and(|right| {
-                                left == right || left.to_uppercase().eq(right.to_uppercase())
-                            })
-                        }) && other.next().is_none()
-                    })
-            })
-        }
-        _ => None,
+        Self { kind, by_key }
     }
+
+    /// The key of a torrent of `kind` with a provisional id.
+    fn key(torrent: &Torrent, kind: Provider) -> Option<String> {
+        if torrent.client_kind.is_some_and(|owner| owner != kind) {
+            return None;
+        }
+        let id = torrent.rd_id.as_deref()?;
+        match kind {
+            Provider::TorBox => (!id.trim().is_empty() && id.eq_ignore_ascii_case(&torrent.hash))
+                .then(|| id.to_ascii_lowercase()),
+            Provider::Highway if is_spool_id(id) => torrent.rd_name.as_deref().map(upper_case),
+            _ => None,
+        }
+    }
+
+    /// Takes the first torrent `remote` is the final entry of.
+    fn take(&mut self, torrents: &[Torrent], remote: &RemoteTorrent) -> Option<usize> {
+        if self.by_key.is_empty() {
+            return None;
+        }
+        match self.kind {
+            Provider::TorBox if !remote.id.trim().is_empty() => self
+                .by_key
+                .get_mut(&remote.hash.to_ascii_lowercase())?
+                .pop_front(),
+            Provider::Highway
+                if remote.id.trim().parse::<i64>().is_ok()
+                    && !remote.filename.trim().is_empty() =>
+            {
+                let candidates = self.by_key.get_mut(&upper_case(&remote.filename))?;
+                // Different names can share their upper case, such as `ß` and `ss`.
+                let position = candidates.iter().position(|&index| {
+                    torrents[index]
+                        .rd_name
+                        .as_deref()
+                        .is_some_and(|name| same_name(name, &remote.filename))
+                })?;
+                candidates.remove(position)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn upper_case(name: &str) -> String {
+    name.chars().flat_map(char::to_uppercase).collect()
+}
+
+/// Whether the names are equal character by character, ignoring case.
+fn same_name(left: &str, right: &str) -> bool {
+    let mut right = right.chars();
+    left.chars().all(|left| {
+        right
+            .next()
+            .is_some_and(|right| left == right || left.to_uppercase().eq(right.to_uppercase()))
+    }) && right.next().is_none()
 }
 
 // Snapshot only persisted provider columns, not payloads or download collections.
@@ -254,7 +360,7 @@ mod tests {
     use rdc_debrid::DebridError;
     use rdc_model::{
         DownloadClient, RemoteFile, TorrentDownloadAction, TorrentFinishedAction,
-        TorrentHostDownloadAction, settings::Settings,
+        TorrentHostDownloadAction,
     };
 
     use super::*;
@@ -507,6 +613,10 @@ mod tests {
 
     #[test]
     fn id_migrations_reject_other_provider_ownership_and_invalid_spool_ids() {
+        let candidate = |torrent: &Torrent, remote: &RemoteTorrent, kind| {
+            let torrents = std::slice::from_ref(torrent);
+            Provisional::index(torrents, kind).take(torrents, remote)
+        };
         let remote = remote("42");
         let mut torrent = Torrent {
             hash: remote.hash.clone(),
@@ -514,23 +624,194 @@ mod tests {
             client_kind: Some(Provider::RealDebrid),
             ..Torrent::default()
         };
-        assert_eq!(
-            migration_candidate(&[torrent.clone()], &remote, Provider::TorBox),
-            None
-        );
+        assert_eq!(candidate(&torrent, &remote, Provider::TorBox), None);
+        torrent.client_kind = Some(Provider::TorBox);
+        assert_eq!(candidate(&torrent, &remote, Provider::TorBox), Some(0));
+        assert_eq!(candidate(&torrent, &remote, Provider::RealDebrid), None);
         torrent.client_kind = None;
         torrent.rd_name = Some(remote.filename.clone());
         torrent.rd_id = Some("g123456789abcdef0123456789abcdef".to_owned());
-        assert_eq!(
-            migration_candidate(&[torrent.clone()], &remote, Provider::Highway),
-            None
-        );
+        assert_eq!(candidate(&torrent, &remote, Provider::Highway), None);
         torrent.rd_id = Some("0123456789abcdef0123456789abcdef".to_owned());
+        assert_eq!(candidate(&torrent, &remote, Provider::Highway), Some(0));
         let mut non_numeric = remote;
         non_numeric.id = "not-a-transfer-id".to_owned();
+        assert_eq!(candidate(&torrent, &non_numeric, Provider::Highway), None);
+    }
+
+    #[test]
+    fn highway_names_match_by_character_and_each_transfer_is_promoted_once() {
+        let spooled = |digit: char, name: &str| Torrent {
+            rd_id: Some(digit.to_string().repeat(32)),
+            rd_name: Some(name.to_owned()),
+            ..Torrent::default()
+        };
+        // All but the last name share one upper case.
+        let torrents = [
+            spooled('1', "straßes"),
+            spooled('2', "strasses"),
+            spooled('3', "STRAßES"),
+            spooled('4', "other"),
+        ];
+        let mut provisional = Provisional::index(&torrents, Provider::Highway);
+        let mut take = |name: &str| {
+            let listed = RemoteTorrent {
+                filename: name.to_owned(),
+                ..remote("42")
+            };
+            provisional.take(&torrents, &listed)
+        };
+        assert_eq!(take("Straßes"), Some(0));
+        assert_eq!(take("Straßes"), Some(2));
+        assert_eq!(take("Straßes"), None);
+        assert_eq!(take("Strasses"), Some(1));
+        assert_eq!(take("Other"), Some(3));
+    }
+
+    #[tokio::test]
+    async fn blank_ids_are_never_imported() {
+        let mut settings = Settings::default();
+        settings.provider.auto_import = true;
+        let fixture = TestEngine::with_settings(settings)
+            .await
+            .expect("test engine");
+        fixture
+            .fake
+            .set_torrents(vec![remote(""), remote(" "), remote("42")]);
+        for _ in 0..2 {
+            fixture.engine.sync_provider().await.expect("sync");
+        }
+        let torrents = fixture.store.torrents().list().await.expect("list");
+        assert_eq!(torrents.len(), 1);
+        assert_eq!(torrents[0].rd_id.as_deref(), Some("42"));
+    }
+
+    #[tokio::test]
+    async fn an_id_listed_twice_is_imported_once_with_its_last_state() {
+        let mut settings = Settings::default();
+        settings.provider.auto_import = true;
+        let fixture = TestEngine::with_settings(settings.clone())
+            .await
+            .expect("test engine");
+        let mut latest = remote("42");
+        latest.progress = 90;
+        let mut torrents = Vec::new();
+        fixture
+            .engine
+            .adopt_unknown(
+                &settings,
+                Provider::TorBox,
+                &mut torrents,
+                vec![&remote("42"), &remote("43"), &latest],
+            )
+            .await
+            .expect("import");
+        let stored = fixture.store.torrents().list().await.expect("list");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(torrents.len(), 2);
+        assert_eq!(stored[0].rd_id.as_deref(), Some("42"));
+        assert_eq!(stored[0].rd_progress, Some(90));
+    }
+
+    #[test]
+    fn every_torrent_of_a_large_account_is_matched_to_its_own_entry() {
+        const COUNT: usize = 20_000;
+        let hash = |index: usize| format!("{index:040x}");
+        let torrents: Vec<_> = (0..COUNT)
+            .map(|index| Torrent {
+                hash: hash(index),
+                // Every other torrent still has its hash as its id.
+                rd_id: Some(if index % 2 == 0 {
+                    hash(index).to_uppercase()
+                } else {
+                    index.to_string()
+                }),
+                ..Torrent::default()
+            })
+            .collect();
+        // Listed in reverse, after as many torrents nobody knows.
+        let remotes: Vec<_> = (0..2 * COUNT)
+            .rev()
+            .map(|index| RemoteTorrent {
+                id: index.to_string(),
+                hash: hash(index),
+                ..RemoteTorrent::default()
+            })
+            .collect();
+        let known = locate(&torrents, &remotes);
+        let mut provisional = Provisional::index(&torrents, Provider::TorBox);
+        for (position, (remote, known)) in remotes.iter().zip(known).enumerate() {
+            let index = 2 * COUNT - 1 - position;
+            assert_eq!(
+                known.or_else(|| provisional.take(&torrents, remote)),
+                (index < COUNT).then_some(index)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_undeletable_directory_does_not_keep_other_missing_torrents() {
+        let mut settings = Settings::default();
+        settings.provider.auto_delete = true;
+        let fixture = TestEngine::with_settings(settings)
+            .await
+            .expect("test engine");
+        let root =
+            std::path::PathBuf::from(&fixture.engine.settings().download_client.download_path);
+        // A category that is a symlink is refused by the local cleanup.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(fixture.tempdir.path(), root.join("linked"))
+            .expect("linked category");
+        tokio::fs::create_dir_all(root.join("Example"))
+            .await
+            .expect("directory");
+        for (id, category) in [("first", Some("linked")), ("second", None)] {
+            insert(
+                &fixture,
+                Some(id),
+                id,
+                &Torrent {
+                    category: category.map(str::to_owned),
+                    rd_name: Some("Example".to_owned()),
+                    rd_status: Some(TorrentStatus::Downloading),
+                    ..Torrent::default()
+                },
+            )
+            .await;
+        }
+        fixture.engine.sync_provider().await.expect("sync");
         assert_eq!(
-            migration_candidate(&[torrent], &non_numeric, Provider::Highway),
-            None
+            fixture.store.torrents().list().await.expect("list"),
+            Vec::new()
+        );
+        assert!(!root.join("Example").exists());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_listing_writes_nothing() {
+        let fixture = TestEngine::new().await.expect("test engine");
+        let listed: Vec<_> = (0..20).map(|id| remote(&id.to_string())).collect();
+        fixture.fake.set_torrents(listed.clone());
+        for remote in &listed {
+            insert(
+                &fixture,
+                Some(&remote.id),
+                &remote.hash,
+                &Torrent::default(),
+            )
+            .await;
+        }
+        let mut reader = fixture.store.torrents().reader().await.expect("reader");
+        assert!(reader.poll().await.expect("read").is_some());
+        fixture.engine.sync_provider().await.expect("first sync");
+        assert!(
+            reader.poll().await.expect("read").is_some(),
+            "the mirror was stored"
+        );
+        fixture.engine.sync_provider().await.expect("second sync");
+        assert!(
+            reader.poll().await.expect("read").is_none(),
+            "nothing changed"
         );
     }
 

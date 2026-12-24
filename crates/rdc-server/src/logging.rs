@@ -1,6 +1,7 @@
 //! Reloadable tracing levels, event-wide redaction, and bounded file rotation.
 
 use std::{
+    borrow::Cow,
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -63,7 +64,7 @@ impl LogControl {
             })
             .collect();
         // Longer overlapping values must be replaced before their substrings.
-        secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
         *self
             .secrets
@@ -73,15 +74,17 @@ impl LogControl {
 
     /// Mask the current secret catalogue in arbitrary text.
     pub fn redact(&self, text: &str) -> String {
-        redact(text, &self.secrets)
+        redact(text, &self.secrets).into_owned()
     }
 }
 
-fn redact(text: &str, secrets: &RwLock<Vec<String>>) -> String {
+fn redact<'a>(text: &'a str, secrets: &RwLock<Vec<String>>) -> Cow<'a, str> {
     let secrets = secrets.read().expect("secret catalogue lock poisoned");
-    let mut result = text.to_owned();
+    let mut result = Cow::Borrowed(text);
     for secret in secrets.iter() {
-        result = result.replace(secret, "*****");
+        if result.contains(secret) {
+            result = Cow::Owned(result.replace(secret, "*****"));
+        }
     }
     result
 }

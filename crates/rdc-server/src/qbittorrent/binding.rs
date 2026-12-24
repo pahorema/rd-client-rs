@@ -11,7 +11,7 @@ use crate::http::ApiError;
 #[derive(Default)]
 pub(super) struct Params {
     values: BTreeMap<String, String>,
-    pub(super) files: Vec<Vec<u8>>,
+    pub(super) files: Vec<Bytes>,
 }
 
 impl Params {
@@ -36,12 +36,16 @@ impl Params {
             .transpose()
     }
 
+    /// A flag in any spelling qBittorrent accepts; `false` when absent or empty.
     pub(super) fn boolean(&self, name: &str) -> Result<bool, ApiError> {
-        match self.get(name) {
-            None => Ok(false),
-            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
-            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-            Some(_) => Err(bad_request(format!("Invalid {name}"))),
+        let value = self.get(name).unwrap_or_default();
+        let is_any = |names: &[&str]| names.iter().any(|name| value.eq_ignore_ascii_case(name));
+        if is_any(&["true", "1", "yes", "on"]) {
+            Ok(true)
+        } else if is_any(&["", "false", "0", "no", "off"]) {
+            Ok(false)
+        } else {
+            Err(bad_request(format!("Invalid {name}")))
         }
     }
 
@@ -74,10 +78,10 @@ impl Params {
                     .map_err(|error| multipart_error(&error))?;
                 if file {
                     if !bytes.is_empty() {
-                        result.files.push(bytes.to_vec());
+                        result.files.push(bytes);
                     }
                 } else {
-                    let value = String::from_utf8(bytes.to_vec()).map_err(bad_request)?;
+                    let value = String::from_utf8(bytes.into()).map_err(bad_request)?;
                     result.values.entry(name).or_insert(value);
                 }
             }

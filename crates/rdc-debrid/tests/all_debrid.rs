@@ -347,6 +347,51 @@ async fn listing_an_empty_change_set_after_an_empty_full_sync_is_empty() {
 }
 
 #[tokio::test]
+async fn a_full_sync_without_a_magnet_list_is_an_error() {
+    for response in [
+        ResponseTemplate::new(200),
+        ResponseTemplate::new(204),
+        success(serde_json::Value::Null),
+        success(json!({"counter": 7, "fullsync": true})),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v4.1/magnet/status"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+
+        let error = client(&server)
+            .list_torrents()
+            .await
+            .expect_err("no magnet list");
+
+        assert!(
+            matches!(error, DebridError::InvalidResponse(_)),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn changes_without_a_magnet_list_keep_the_known_magnets() {
+    let server = MockServer::start().await;
+    mock_live(
+        &server,
+        0,
+        json!({"counter": 7, "fullsync": true, "magnets": [magnet(1, 1)]}),
+    )
+    .await;
+    mock_live(&server, 7, json!({"counter": 8})).await;
+    let client = client(&server);
+
+    client.list_torrents().await.expect("full sync");
+    let torrents = client.list_torrents().await.expect("no changes");
+
+    assert_eq!(ids(&torrents), ["1"]);
+}
+
+#[tokio::test]
 async fn a_new_full_sync_replaces_the_known_magnets() {
     let server = MockServer::start().await;
     mock_live(

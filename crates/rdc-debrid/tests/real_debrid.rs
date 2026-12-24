@@ -303,6 +303,29 @@ async fn listing_requests_pages_until_a_page_that_is_not_full() {
 }
 
 #[tokio::test]
+async fn a_listing_that_repeats_its_first_page_is_an_error() {
+    let server = MockServer::start().await;
+    mock_server_time(&server, "2024-05-01T12:00:00+00:00").await;
+    let page: Vec<serde_json::Value> = (0..5000).map(|index| listed(&index.to_string())).collect();
+    Mock::given(method("GET"))
+        .and(path("/rest/1.0/torrents"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let error = client(&server)
+        .list_torrents()
+        .await
+        .expect_err("the offset is ignored");
+
+    assert!(
+        matches!(error, DebridError::InvalidResponse(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn listing_without_content_is_empty() {
     let server = MockServer::start().await;
     mock_server_time(&server, "2024-05-01T12:00:00+00:00").await;

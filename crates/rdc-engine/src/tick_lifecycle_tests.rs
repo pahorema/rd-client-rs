@@ -9,17 +9,17 @@ use sqlx::{Connection, sqlite::SqliteConnectOptions};
 use std::path::PathBuf;
 use tokio::fs;
 
-fn minutes_ago(minutes: i64) -> Timestamp {
+pub(super) fn minutes_ago(minutes: i64) -> Timestamp {
     Timestamp::now()
         .checked_sub(SignedDuration::from_mins(minutes))
         .expect("past instant")
 }
 
-fn torrent_folder(test: &TestEngine) -> PathBuf {
+pub(super) fn torrent_folder(test: &TestEngine) -> PathBuf {
     PathBuf::from(&test.engine.settings().download_client.download_path).join("Example")
 }
 
-fn provider_deletes(test: &TestEngine) -> usize {
+pub(super) fn provider_deletes(test: &TestEngine) -> usize {
     test.fake
         .calls()
         .iter()
@@ -27,7 +27,12 @@ fn provider_deletes(test: &TestEngine) -> usize {
         .count()
 }
 
-async fn mark_completed(test: &TestEngine, id: Uuid, error: Option<&str>, at: Timestamp) {
+pub(super) async fn mark_completed(
+    test: &TestEngine,
+    id: Uuid,
+    error: Option<&str>,
+    at: Timestamp,
+) {
     test.store
         .torrents()
         .update_complete(id, error, Some(at), RetryOnError::Skip)
@@ -36,7 +41,7 @@ async fn mark_completed(test: &TestEngine, id: Uuid, error: Option<&str>, at: Ti
 }
 
 /// Moves the stored addition time into the past; the store never rewrites it.
-async fn backdate_added(test: &TestEngine, id: Uuid, at: Timestamp) {
+pub(super) async fn backdate_added(test: &TestEngine, id: Uuid, at: Timestamp) {
     let options = SqliteConnectOptions::new().filename(test.tempdir.path().join("rd-client.db"));
     let mut connection = sqlx::SqliteConnection::connect_with(&options)
         .await

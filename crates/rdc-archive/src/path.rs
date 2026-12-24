@@ -54,6 +54,20 @@ pub(crate) fn join_name(base: &Path, name: &str) -> Result<PathBuf, Error> {
             name: name.to_owned(),
         });
     }
+    let mut path = base.to_owned();
+    for component in Path::new(name).components() {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(Error::UnsafeName {
+                    name: name.to_owned(),
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(Error::io("inspect directory", &path)(error)),
+        }
+    }
     Ok(base.join(name))
 }
 

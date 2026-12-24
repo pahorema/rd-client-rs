@@ -143,6 +143,7 @@ async fn compressed_files_are_refused() {
         "Movie/archive.zip",
         "Movie/archive.rar",
         "Movie/archive.tar",
+        "Movie/archive.RAR",
     ] {
         layout.mount_file(name);
         let (result, _) = link(layout.request(name)).await;
@@ -235,6 +236,48 @@ async fn existing_file_or_link_at_the_destination_is_replaced() {
     let (again, destination) = link(request).await;
     assert!(again.is_ok(), "{again:?}");
     assert_links_to(&destination, &source);
+}
+
+#[tokio::test]
+async fn wildcard_mount_finds_nested_paths_and_prefers_them_to_a_basename_match() {
+    let layout = Layout::new();
+    let source = layout.mount_file("provider/Show/Season 1/episode.mkv");
+    layout.mount_file("provider/Season 1/episode.mkv");
+    let mut request = layout.request("Show/Season 1/episode.mkv");
+    request.mount_path.push('*');
+    let (result, destination) = link(request).await;
+    assert_eq!(result, Ok(source.display().to_string()));
+    assert_links_to(&destination, &source);
+}
+
+#[tokio::test]
+async fn a_failed_link_never_removes_the_source_or_existing_destination() {
+    let layout = Layout::new();
+    let source = layout.mount_file("Movie.mkv");
+    let mut request = layout.request("Movie.mkv");
+    request.destination.clone_from(&source);
+    let (result, _) = link(request).await;
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&source).unwrap(), b"Movie.mkv");
+
+    let request = layout.request("Movie.mkv");
+    std::fs::create_dir(&request.destination).unwrap();
+    let (result, destination) = link(request).await;
+    assert!(result.is_err());
+    assert!(destination.is_dir());
+    assert_eq!(std::fs::read_dir(&layout.downloads).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn lookup_never_uses_parent_components_or_a_parent_like_stem() {
+    let layout = Layout::new();
+    layout.mount_file("../outside.mkv");
+    layout.mount_file("../...mkv");
+    for relative in ["../outside.mkv", "...mkv"] {
+        let (result, path) = link(layout.request(relative)).await;
+        assert!(result.is_err());
+        assert!(!path.exists());
+    }
 }
 
 #[tokio::test]

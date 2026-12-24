@@ -110,6 +110,12 @@ pub trait DownloadEngine: Send + Sync + fmt::Debug {
     /// Subscribes to progress updates.
     fn progress(&self) -> watch::Receiver<Progress>;
 
+    /// Bytes restored from an earlier transfer. Included in [`Progress::bytes_done`]
+    /// but not transferred in this session. Set before publishing restored progress.
+    fn resumed_bytes(&self) -> u64 {
+        0
+    }
+
     /// Returns a handle on the transfer's single outcome.
     fn completion(&self) -> Completion;
 
@@ -119,8 +125,7 @@ pub trait DownloadEngine: Send + Sync + fmt::Debug {
     /// Stops following the transfer without touching the remote downloader's job, so a later
     /// run can adopt it through the remote id; idempotent, never fails.
     ///
-    /// The default cancels: an engine whose transfer lives only in this process (the internal
-    /// HTTP and symlink engines) leaves nothing behind that a later run could adopt.
+    /// The default cancels. The internal HTTP engine instead saves resumable progress.
     async fn detach(&self) {
         self.cancel().await;
     }

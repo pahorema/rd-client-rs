@@ -75,7 +75,7 @@ async fn requests_redact_query_form_json_and_dynamic_secrets_without_changing_bo
         (
             "/api/torrents",
             "application/json",
-            r#"{"magnetLink":"https://tracker.example/get?key=json-passkey"}"#,
+            r#"{"magnetLink":"https://json-user:json-pass@tracker.example/private-path/get?key=json-passkey#json-fragment","urls":"magnet:?xt=urn:btih:example&ws=https://tracker.example/seed-pass","trackers":"raw-passkey","cookie":"cookie-value","api_key":"api-secret","access_token":"access-secret"}"#,
         ),
     ] {
         let response = app
@@ -127,6 +127,15 @@ async fn requests_redact_query_form_json_and_dynamic_secrets_without_changing_bo
         "form-passkey",
         "magnet-passkey",
         "json-passkey",
+        "json-user",
+        "json-pass",
+        "private-path",
+        "json-fragment",
+        "seed-pass",
+        "raw-passkey",
+        "cookie-value",
+        "api-secret",
+        "access-secret",
     ] {
         assert!(!output.contains(secret), "leaked {secret}: {output}");
     }

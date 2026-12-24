@@ -3,11 +3,13 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::StatusCode;
+use reqwest::redirect::Policy;
+use reqwest::{StatusCode, Url};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::error::excerpt;
 use crate::{DownloadStatus, Error};
 
 /// Request timeout used when [`ClientBuilder::timeout`] is not called.
@@ -25,6 +27,12 @@ const RPC_SUFFIX: &str = "/jsonrpc";
 /// Identifier sent with every request; aria2 echoes it back and it is not otherwise used.
 const REQUEST_ID: &str = "rd-client";
 
+/// Longest response body read into memory; two thousand listed downloads stay well below it.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Redirects followed before a request fails.
+const MAX_REDIRECTS: usize = 10;
+
 /// Configures and builds a [`Client`].
 #[derive(Clone)]
 #[must_use]
@@ -39,7 +47,7 @@ pub struct ClientBuilder {
 impl fmt::Debug for ClientBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientBuilder")
-            .field("url", &self.url)
+            .field("url", &without_user_info(&self.url))
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("timeout", &self.timeout)
             .field("retry_count", &self.retry_count)
@@ -90,6 +98,7 @@ impl ClientBuilder {
         let http = reqwest::Client::builder()
             .user_agent(concat!("rd-client/", env!("CARGO_PKG_VERSION")))
             .timeout(self.timeout)
+            .redirect(same_host_redirects())
             .build()
             .map_err(Error::ClientBuild)?;
         let token = self
@@ -122,7 +131,7 @@ pub struct Client {
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
-            .field("url", &self.url)
+            .field("url", &without_user_info(&self.url))
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("retry_count", &self.retry_count)
             .field("retry_delay", &self.retry_delay)
@@ -413,7 +422,7 @@ impl Client {
             }
             return Err(Error::Status {
                 status: status.as_u16(),
-                body,
+                body: excerpt(&body),
             });
         }
         if status == StatusCode::NO_CONTENT || body.is_empty() {
@@ -430,8 +439,9 @@ impl Client {
         let mut retry: u32 = 0;
         loop {
             match self.send(request).await {
-                Ok(response) => return Ok(response),
-                Err(error) if retry < self.retry_count && policy.allows(&error) => {
+                Err(Error::Transport(error))
+                    if retry < self.retry_count && policy.allows(&error) =>
+                {
                     retry += 1;
                     tracing::debug!(
                         method = request.method,
@@ -439,19 +449,63 @@ impl Client {
                         error = %error,
                         "aria2 request failed, retrying"
                     );
-                    tokio::time::sleep(self.retry_delay * retry).await;
+                    tokio::time::sleep(self.retry_delay.saturating_mul(retry)).await;
                 }
-                Err(error) => return Err(Error::Transport(error)),
+                result => return result,
             }
         }
     }
 
-    async fn send(&self, request: &Request<'_>) -> Result<(StatusCode, String), reqwest::Error> {
-        let response = self.http.post(&self.url).json(request).send().await?;
-        let status = response.status();
-        let body = response.text().await?;
-        Ok((status, body))
+    async fn send(&self, request: &Request<'_>) -> Result<(StatusCode, String), Error> {
+        let mut response = self
+            .http
+            .post(&self.url)
+            .json(request)
+            .send()
+            .await
+            .map_err(Error::Transport)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(Error::Transport)? {
+            if chunk.len() > MAX_BODY_BYTES - body.len() {
+                return Err(Error::TooLong);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8(body)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        Ok((response.status(), body))
     }
+}
+
+/// Follows redirects on the same host only, and never from HTTPS to HTTP: a redirect that
+/// keeps the method resends the body, which carries the RPC secret.
+fn same_host_redirects() -> Policy {
+    Policy::custom(|attempt| {
+        let hops = attempt.previous();
+        if hops.len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let safe = hops.last().is_some_and(|from| {
+            from.host_str() == attempt.url().host_str()
+                && (from.scheme() != "https" || attempt.url().scheme() == "https")
+        });
+        if safe {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// `url` for debug output, without the credentials a reverse proxy may need in it.
+fn without_user_info(url: &str) -> String {
+    let Ok(mut url) = Url::parse(url) else {
+        return "<invalid URL>".to_owned();
+    };
+    // Both only fail for URLs without a host, which cannot hold credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.into()
 }
 
 /// Which transport failures of a request are retried.
@@ -475,7 +529,7 @@ impl Retry {
 fn decode<T: DeserializeOwned>(body: &str) -> Result<T, Error> {
     serde_json::from_str(body).map_err(|source| Error::Decode {
         source,
-        body: body.to_owned(),
+        body: excerpt(body),
     })
 }
 

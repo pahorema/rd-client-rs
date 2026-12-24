@@ -40,19 +40,19 @@ pub(crate) fn flag(row: &SqliteRow, column: &'static str) -> Result<bool> {
 }
 
 pub(crate) fn uuid(row: &SqliteRow, column: &'static str) -> Result<Uuid> {
-    codec::parse_uuid(column, &text(row, column)?)
+    codec::parse_uuid(column, row.try_get(column)?)
 }
 
 pub(crate) fn timestamp(row: &SqliteRow, column: &'static str) -> Result<Timestamp> {
-    codec::parse_timestamp(column, &text(row, column)?)
+    codec::parse_timestamp(column, row.try_get(column)?)
 }
 
 pub(crate) fn optional_timestamp(
     row: &SqliteRow,
     column: &'static str,
 ) -> Result<Option<Timestamp>> {
-    optional_text(row, column)?
-        .map(|text| codec::parse_timestamp(column, &text))
+    row.try_get::<Option<&str>, _>(column)?
+        .map(|text| codec::parse_timestamp(column, text))
         .transpose()
 }
 
