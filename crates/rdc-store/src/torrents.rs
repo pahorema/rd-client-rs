@@ -9,7 +9,7 @@ mod tests;
 use std::collections::HashMap;
 
 use rdc_model::{Download, Torrent};
-use sqlx::{SqlitePool, sqlite::SqliteRow};
+use sqlx::{SqliteConnection, SqlitePool, sqlite::SqliteRow};
 use uuid::Uuid;
 
 use crate::{
@@ -36,6 +36,22 @@ mod writes;
 
 pub use self::writes::{NewTorrent, RetryOnError};
 
+const ALL_ROWS: &str = concat!(
+    "SELECT ",
+    torrent_columns!(),
+    r#" FROM "Torrents" WHERE "Type" = 0 ORDER BY rowid"#
+);
+
+fn decode_rows(rows: Vec<SqliteRow>) -> Result<Vec<Torrent>> {
+    let mut torrents = Vec::with_capacity(rows.len());
+    for row in rows {
+        torrents.push(from_row(&row)?);
+    }
+    // Timestamps may have different offsets; SQL text ordering is not chronological.
+    torrents.sort_by_key(|torrent| (torrent.priority.unwrap_or(NO_PRIORITY), torrent.added));
+    Ok(torrents)
+}
+
 /// Sort key of torrents without a priority.
 const NO_PRIORITY: i32 = 9999;
 
@@ -58,11 +74,7 @@ impl<'store> Torrents<'store> {
     /// Fails on database errors and undecodable rows.
     pub async fn list(&self) -> Result<Vec<Torrent>> {
         self.list_matching(
-            concat!(
-                "SELECT ",
-                torrent_columns!(),
-                r#" FROM "Torrents" WHERE "Type" = 0 ORDER BY rowid"#
-            ),
+            ALL_ROWS,
             concat!(
                 "SELECT ",
                 download_columns!(),
@@ -71,6 +83,32 @@ impl<'store> Torrents<'store> {
             ),
         )
         .await
+    }
+
+    /// All visible rows in queue order, without downloads or payloads.
+    pub async fn list_rows(&self) -> Result<Vec<Torrent>> {
+        decode_rows(sqlx::query(ALL_ROWS).fetch_all(self.pool).await?)
+    }
+
+    /// Candidates for retry, expiry or delayed cleanup, without downloads or payloads.
+    /// The engine evaluates deadlines against the decoded instants. Provider-only
+    /// cleanup (action 2) is done once the remote id has been cleared.
+    pub async fn list_due(&self) -> Result<Vec<Torrent>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            torrent_columns!(),
+            r#" FROM "Torrents" AS t WHERE t."Type" = 0 AND (
+                t."Retry" IS NOT NULL
+                OR (t."Completed" IS NOT NULL AND t."Error" IS NOT NULL AND t."DeleteOnError" > 0)
+                OR (t."Completed" IS NOT NULL AND t."Error" IS NULL AND t."FinishedAction" <> 0
+                    AND NOT (t."FinishedAction" = 2 AND t."RdId" IS NULL))
+                OR (t."Completed" IS NULL AND t."Lifetime" > 0 AND NOT EXISTS (
+                    SELECT 1 FROM "Downloads" AS d WHERE d."TorrentId" = t."TorrentId"))
+            ) ORDER BY t.rowid"#
+        ))
+        .fetch_all(self.pool)
+        .await?;
+        decode_rows(rows)
     }
 
     /// Like [`list`](Self::list), restricted to torrents that are not
@@ -104,23 +142,14 @@ impl<'store> Torrents<'store> {
         torrents_sql: &'static str,
         downloads_sql: &'static str,
     ) -> Result<Vec<Torrent>> {
-        let rows = sqlx::query(torrents_sql).fetch_all(self.pool).await?;
-        let mut torrents = rows.iter().map(from_row).collect::<Result<Vec<_>>>()?;
-
-        let rows = sqlx::query(downloads_sql).fetch_all(self.pool).await?;
-        let mut by_torrent: HashMap<Uuid, Vec<Download>> = HashMap::new();
-        for row in &rows {
-            let download = downloads::from_row(row)?;
-            by_torrent
-                .entry(download.torrent_id)
-                .or_default()
-                .push(download);
+        // Both queries must see the same commit, even if a writer completes or
+        // deletes a torrent between them. Never hold a write lock for this read.
+        let mut tx = self.pool.begin().await?;
+        let mut torrents = decode_rows(sqlx::query(torrents_sql).fetch_all(&mut *tx).await?)?;
+        if !torrents.is_empty() {
+            attach_downloads(&mut tx, &mut torrents, downloads_sql).await?;
         }
-        for torrent in &mut torrents {
-            torrent.downloads = by_torrent.remove(&torrent.torrent_id).unwrap_or_default();
-        }
-
-        torrents.sort_by_key(|torrent| (torrent.priority.unwrap_or(NO_PRIORITY), torrent.added));
+        tx.commit().await?;
         Ok(torrents)
     }
 
@@ -213,6 +242,28 @@ impl<'store> Torrents<'store> {
         .await?;
         rows.iter().map(downloads::from_row).collect()
     }
+}
+
+async fn attach_downloads(
+    connection: &mut SqliteConnection,
+    torrents: &mut [Torrent],
+    sql: &'static str,
+) -> Result<()> {
+    let rows = sqlx::query(sql).fetch_all(connection).await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut by_id: HashMap<_, _> = torrents
+        .iter_mut()
+        .map(|t| (t.torrent_id, &mut t.downloads))
+        .collect();
+    for row in rows {
+        let download = downloads::from_row(&row)?;
+        if let Some(files) = by_id.get_mut(&download.torrent_id) {
+            files.push(download);
+        }
+    }
+    Ok(())
 }
 
 /// The visible torrent row with this id, without downloads and payload.

@@ -129,6 +129,45 @@ async fn incomplete_listing_and_payloadless_get_skip_what_they_do_not_need() {
 }
 
 #[tokio::test]
+async fn lifecycle_queries_skip_inert_rows_but_retain_retry_and_cleanup_candidates() {
+    let (_dir, store) = temp_store().await;
+    let pool = &store.pool;
+    for (key, hash) in [(FIRST, "a"), (SECOND, "b"), (THIRD, "c"), (FOURTH, "d")] {
+        insert_torrent_row(pool, key, hash, "2026-01-01 10:00:00+00:00", 0).await;
+    }
+    insert_download_row(pool, FIRST, FIRST, "https://host/1").await;
+    execute(pool, r#"
+        UPDATE "Torrents" SET "Lifetime" = 10 WHERE "Hash" IN ('a', 'b');
+        UPDATE "Torrents" SET "Completed" = "Added", "FinishedAction" = 2 WHERE "Hash" IN ('c', 'd');
+        UPDATE "Torrents" SET "RdId" = 'remote', "Priority" = 1 WHERE "Hash" = 'c';
+    "#).await;
+    let rows = store.torrents();
+    let hashes = |items: Vec<Torrent>| {
+        assert!(
+            items
+                .iter()
+                .all(|t| t.downloads.is_empty() && t.payload.is_none())
+        );
+        items.into_iter().map(|t| t.hash).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        hashes(rows.list_rows().await.unwrap()),
+        ["c", "a", "b", "d"]
+    );
+    assert_eq!(hashes(rows.list_due().await.unwrap()), ["c", "b"]);
+    execute(
+        pool,
+        r#"
+        UPDATE "Torrents" SET "Retry" = "Added" WHERE "Hash" = 'a';
+        UPDATE "Torrents" SET "Error" = 'failed' WHERE "Hash" IN ('c', 'd');
+        UPDATE "Torrents" SET "DeleteOnError" = 1 WHERE "Hash" = 'd';
+    "#,
+    )
+    .await;
+    assert_eq!(hashes(rows.list_due().await.unwrap()), ["a", "b", "d"]);
+}
+
+#[tokio::test]
 async fn get_decodes_every_column_with_downloads_and_payload() {
     let (_dir, store) = temp_store().await;
     let pool = &store.pool;
