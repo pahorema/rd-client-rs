@@ -67,13 +67,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Extracts, skips or fails the torrent's downloads that wait for it; returns whether
+    /// there were any, so their rows may have changed.
     pub(crate) async fn start_unpacks(
         &self,
         torrent: &Torrent,
         limit: usize,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         if !torrent.downloads.iter().any(awaits_unpack) {
-            return Ok(());
+            return Ok(false);
         }
         let settings = self.settings();
         let root = Path::new(&settings.download_client.download_path);
@@ -250,7 +252,11 @@ impl Engine {
                     registry.insert(download.download_id, active.clone());
                 }
             }
-            let link = primary.link.clone().unwrap_or_default();
+            // The failure is persisted: identify the archive, never its signed URL.
+            let filename = request
+                .archive
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
             let torrent_name = torrent.rd_name.clone().unwrap_or_default();
             tokio::spawn(async move {
                 let result = rdc_archive::unpack(
@@ -261,11 +267,11 @@ impl Engine {
                     cancel,
                 )
                 .await
-                .map_err(|error| error.unpack_failure_message(Some(&link), &torrent_name));
+                .map_err(|error| error.unpack_failure_message(filename.as_deref(), &torrent_name));
                 completion.complete(result);
             });
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn fail_unpack(&self, id: uuid::Uuid, error: &str) -> Result<(), EngineError> {

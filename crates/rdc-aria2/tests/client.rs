@@ -141,6 +141,7 @@ async fn rpc_error_with_error_status_is_typed_and_not_retried() {
         "{error:?}"
     );
     assert_eq!(error.rpc_code(), Some(1));
+    assert!(error.is_unauthorized());
     assert_eq!(error.to_string(), "aria2 error 1: Unauthorized");
 }
 
@@ -276,6 +277,91 @@ fn debug_output_redacts_the_secret() {
     let debug = format!("{client:?}");
 
     assert!(!debug.contains("hunter2"), "{debug}");
+}
+
+#[test]
+fn debug_output_hides_credentials_in_the_url() {
+    let builder = Client::builder("http://user:hunter2@aria2:6800/jsonrpc");
+    let debug = format!("{builder:?} {:?}", builder.clone().build().unwrap());
+
+    assert!(!debug.contains("hunter2"), "{debug}");
+    assert!(debug.contains("http://aria2:6800/jsonrpc"), "{debug}");
+}
+
+#[tokio::test]
+async fn redirects_to_another_host_do_not_receive_the_secret() {
+    let server = MockServer::start().await;
+    // The same server under another host name stands for a foreign one.
+    let foreign = rpc_url(&server).replace("127.0.0.1", "localhost");
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", foreign.as_str()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = client(&server, "secret").version().await.unwrap_err();
+
+    assert!(
+        matches!(error, Error::Status { status: 307, .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn redirects_on_the_same_host_are_followed() {
+    let server = MockServer::start().await;
+    Mock::given(path("/jsonrpc"))
+        .respond_with(ResponseTemplate::new(308).insert_header("Location", "/aria2/jsonrpc"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/aria2/jsonrpc"))
+        .and(body_json(request(
+            "aria2.getVersion",
+            &json!(["token:secret"]),
+        )))
+        .respond_with(result(&json!({"version": "1.37.0"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let version = client(&server, "secret").version().await.unwrap();
+
+    assert_eq!(version.version, "1.37.0");
+}
+
+#[tokio::test]
+async fn long_unexpected_bodies_are_quoted_as_an_excerpt() {
+    let long = "é".repeat(1000);
+    for status in [200, 502] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(long.clone()))
+            .mount(&server)
+            .await;
+
+        let error = client(&server, "secret").version().await.unwrap_err();
+
+        let (Error::Status { body, .. } | Error::Decode { body, .. }) = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(body.chars().count(), 300, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn refused_connections_name_the_cause() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let client = Client::builder(format!("http://{address}/jsonrpc"))
+        .build()
+        .unwrap();
+
+    let error = client.version().await.unwrap_err();
+
+    assert!(matches!(error, Error::Transport(_)), "{error:?}");
+    assert!(error.to_string().contains("refused"), "{error}");
 }
 
 fn status_json(gid: &str, status: &str, uri: &str) -> Value {
@@ -646,4 +732,5 @@ async fn unknown_gid_is_reported_as_rpc_error() {
         .unwrap_err();
 
     assert_eq!(error.rpc_code(), Some(1));
+    assert!(!error.is_unauthorized());
 }

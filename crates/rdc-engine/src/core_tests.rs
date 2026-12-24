@@ -7,9 +7,12 @@ use crate::{
 use jiff::Timestamp;
 use rdc_debrid::{DebridProvider, DebridUser};
 use rdc_model::{Provider, settings::Settings};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 #[tokio::test]
@@ -184,4 +187,38 @@ async fn profile_combines_account_expiration_with_premium_flag() {
     );
     assert!(!profile.is_insecure);
     test.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_gives_up_on_a_provider_that_never_answers() {
+    let mut settings = Settings::default();
+    settings.provider.api_key = "fake".to_owned();
+    let test = TestEngine::with_settings(settings).await.expect("engine");
+    test.fake.hold_adds();
+    let engine = test.engine.clone();
+    let adding = tokio::spawn(async move {
+        engine
+            .add_magnet(
+                "magnet:?xt=urn:btih:0123456789012345678901234567890123456789",
+                crate::TorrentTemplate::default(),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while test.fake.calls().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("addition sent");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(test.engine.shutdown(), test.engine.shutdown())
+    })
+    .await
+    .expect("shutdown is bounded");
+    assert!(adding.await.expect("caller").is_err());
+    let torrents = test.store.torrents().list().await.expect("list");
+    assert_eq!(torrents.len(), 1);
+    assert_eq!(torrents[0].rd_id, None);
+    assert_eq!(torrents[0].completed, None, "still queued for the next run");
 }

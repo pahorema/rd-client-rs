@@ -63,8 +63,12 @@ pub fn verify_file_size(path: &Path, expected: u64) -> Result<(), VerifyFileSize
             });
         }
     };
+    check_size(actual, expected)
+}
+
+pub(crate) fn check_size(actual: u64, expected: u64) -> Result<(), VerifyFileSizeError> {
     let tolerance = MIN_TOLERANCE.max(expected / 100);
-    if actual.abs_diff(expected) > tolerance {
+    if expected != 0 && actual.abs_diff(expected) > tolerance {
         return Err(VerifyFileSizeError::OutOfRange {
             actual,
             expected,

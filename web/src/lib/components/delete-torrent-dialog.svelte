@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { torrents as torrentsApi } from '#lib/api/index.js';
 	import type { DeleteOptions } from '#lib/api/types.js';
+	import { runBulk } from '#lib/bulk.js';
 	import ConfirmDialog from '#lib/components/confirm-dialog.svelte';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
@@ -43,13 +44,8 @@
 	}
 
 	async function remove() {
-		const ids = [...torrentIds];
-		const results = await Promise.allSettled(ids.map((id) => torrentsApi.delete(id, options)));
-		const failure = results.find((result) => result.status === 'rejected');
-
-		if (failure) {
-			throw failure.reason;
-		}
+		const confirmed = { ...options };
+		await runBulk(torrentIds, (id) => torrentsApi.delete(id, confirmed));
 	}
 </script>
 

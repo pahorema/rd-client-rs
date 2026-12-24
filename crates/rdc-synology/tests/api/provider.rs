@@ -2,7 +2,7 @@ use rdc_synology::{Credentials, SessionProvider};
 use serde_json::json;
 use tokio::task::JoinSet;
 use wiremock::matchers::{body_string_contains, method, path, query_param};
-use wiremock::{Mock, MockServer};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::common::{failure, logged_in, mount_info, ok, ok_without_data};
 
@@ -138,24 +138,64 @@ async fn invalidate_without_a_session_drops_the_current_one() {
     assert_ne!(first, second);
 }
 
-#[tokio::test]
-async fn failed_login_is_reported_and_not_cached() {
-    let server = MockServer::start().await;
-    mount_info(&server).await;
+/// Answers the first login with `response`.
+async fn fail_first_login(server: &MockServer, response: ResponseTemplate) {
     Mock::given(method("POST"))
-        .respond_with(failure(400))
+        .respond_with(response)
         .up_to_n_times(1)
         .expect(1)
-        .mount(&server)
+        .mount(server)
         .await;
+}
+
+#[tokio::test]
+async fn a_login_that_failed_without_a_refusal_is_tried_again() {
+    for response in [failure(110), ResponseTemplate::new(502)] {
+        let server = MockServer::start().await;
+        mount_info(&server).await;
+        fail_first_login(&server, response).await;
+        expect_login(&server, "pass", "sid-1", 1).await;
+        let provider = SessionProvider::new();
+        let credentials = credentials(&server, "pass");
+
+        provider.session(&credentials).await.unwrap_err();
+        let session = provider.session(&credentials).await;
+
+        assert!(session.is_ok(), "{session:?}");
+    }
+}
+
+#[tokio::test]
+async fn refused_credentials_are_not_sent_again_until_they_change() {
+    let server = MockServer::start().await;
+    mount_info(&server).await;
+    fail_first_login(&server, failure(400)).await;
+    expect_login(&server, "corrected", "sid-1", 1).await;
+    let provider = SessionProvider::new();
+    let wrong = credentials(&server, "wrong");
+
+    for _ in 0..20 {
+        let error = provider.session(&wrong).await.unwrap_err();
+        assert_eq!(error.api_code(), Some(400));
+    }
+    let session = provider.session(&credentials(&server, "corrected")).await;
+
+    assert!(session.is_ok(), "{session:?}");
+}
+
+#[tokio::test]
+async fn invalidate_without_a_session_lets_refused_credentials_be_sent_again() {
+    let server = MockServer::start().await;
+    mount_info(&server).await;
+    fail_first_login(&server, failure(401)).await;
     expect_login(&server, "pass", "sid-1", 1).await;
     let provider = SessionProvider::new();
     let credentials = credentials(&server, "pass");
 
-    let error = provider.session(&credentials).await.unwrap_err();
+    provider.session(&credentials).await.unwrap_err();
+    provider.invalidate(None).await;
     let session = provider.session(&credentials).await;
 
-    assert_eq!(error.api_code(), Some(400));
     assert!(session.is_ok(), "{session:?}");
 }
 

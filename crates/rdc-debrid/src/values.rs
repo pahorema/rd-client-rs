@@ -1,5 +1,7 @@
 //! Small conversions of values read from provider answers.
 
+use crate::error::DebridError;
+
 /// Longest part of a response body quoted in error messages.
 const BODY_EXCERPT_CHARS: usize = 300;
 
@@ -9,6 +11,17 @@ pub(crate) fn excerpt(body: &str) -> &str {
     body.char_indices()
         .nth(BODY_EXCERPT_CHARS)
         .map_or(body, |(end, _)| &body[..end])
+}
+
+/// The error of a listing page that repeats the one before it.
+///
+/// The provider ignored the requested position then, so reading on would
+/// never end. The listing is not usable either: torrents missing from it
+/// would count as deleted.
+pub(crate) fn repeated_page(provider: &str) -> DebridError {
+    DebridError::InvalidResponse(format!(
+        "{provider} returned the same page of the torrent list twice"
+    ))
 }
 
 /// `text` unless it is missing, empty or only whitespace.

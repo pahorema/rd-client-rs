@@ -109,12 +109,18 @@ impl fmt::Debug for DownloadClientSettings {
             )
             .field("bind_to_specific_ip", &self.bind_to_specific_ip)
             .field("bind_ip_address", &self.bind_ip_address)
-            .field("aria2c_url", &self.aria2c_url)
+            .field("aria2c_url", &redacted_proxy(&self.aria2c_url))
             .field("aria2c_secret", &REDACTED)
             .field("aria2c_download_path", &self.aria2c_download_path)
             .field("rclone_mount_path", &self.rclone_mount_path)
-            .field("download_station_url", &self.download_station_url)
-            .field("download_station_username", &self.download_station_username)
+            .field(
+                "download_station_url",
+                &redacted_proxy(&self.download_station_url),
+            )
+            .field(
+                "download_station_username",
+                &self.download_station_username.as_ref().map(|_| REDACTED),
+            )
             .field(
                 "download_station_password",
                 &self.download_station_password.as_ref().map(|_| REDACTED),

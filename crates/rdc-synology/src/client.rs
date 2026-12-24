@@ -1,19 +1,34 @@
 //! Connection to one DSM and the request/response envelope shared by every API.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::StatusCode;
+use reqwest::redirect::Policy;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::api::{Api, ApiDescription, Apis};
+use crate::api::{AUTH_API, Api, ApiDescription, Apis};
 use crate::{ApiError, Error, Session};
 
 /// Request timeout used by [`Client::connect`].
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// How long a connection to DSM may take. The request timeout leaves time for sleeping disks
+/// to spin up; an unreachable NAS is noticed sooner.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest response body read into memory; the longest task lists stay well below it.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Longest part of a response body kept in an error.
+const BODY_EXCERPT_CHARS: usize = 300;
+
+/// Redirects followed before a request fails.
+const MAX_REDIRECTS: usize = 10;
 
 /// Connection to one DSM, with the API locations it reported.
 ///
@@ -24,12 +39,20 @@ pub struct Client {
     inner: Arc<Inner>,
 }
 
-#[derive(Debug)]
 struct Inner {
     http: reqwest::Client,
     /// `<dsm url>/webapi`, without a trailing slash.
     base: String,
     apis: Apis,
+}
+
+impl fmt::Debug for Inner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Inner")
+            .field("base", &without_user_info(&self.base))
+            .field("apis", &self.apis)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Response envelope of every DSM Web API call.
@@ -83,6 +106,9 @@ impl Client {
         let http = reqwest::Client::builder()
             .user_agent(concat!("rd-client/", env!("CARGO_PKG_VERSION")))
             .timeout(timeout)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(same_host_redirects())
+            .referer(false)
             .build()
             .map_err(Error::ClientBuild)?;
         let descriptions: HashMap<String, ApiDescription> = get(
@@ -95,7 +121,11 @@ impl Client {
         )
         .await?;
         let apis = Apis::discovered(&descriptions);
-        tracing::debug!(base, ?apis, "discovered Synology APIs");
+        tracing::debug!(
+            base = without_user_info(&base),
+            ?apis,
+            "discovered Synology APIs"
+        );
         Ok(Self {
             inner: Arc::new(Inner { http, base, apis }),
         })
@@ -201,11 +231,9 @@ async fn finish<T: DeserializeOwned>(
     if status != StatusCode::OK {
         return Err(Error::UnexpectedStatus(status.as_u16()));
     }
-    let body = response.text().await.map_err(transport)?;
-    let envelope: Envelope = match serde_json::from_str(&body) {
-        Ok(envelope) => envelope,
-        Err(source) => return Err(Error::Decode { source, body }),
-    };
+    let body = read_body(response).await?;
+    let envelope: Envelope =
+        serde_json::from_str(&body).map_err(|source| undecodable(source, api, &body))?;
     if !envelope.success {
         let error = envelope.error.unwrap_or_default();
         let api_error = error.errors.into_iter().fold(
@@ -216,7 +244,61 @@ async fn finish<T: DeserializeOwned>(
     }
     // Calls without a result answer with no `data`; treat that as an empty object.
     let data = envelope.data.unwrap_or_else(|| Value::Object(Map::new()));
-    serde_json::from_value(data).map_err(|source| Error::Decode { source, body })
+    serde_json::from_value(data).map_err(|source| undecodable(source, api, &body))
+}
+
+/// Reads a UTF-8 body of at most [`MAX_BODY_BYTES`].
+async fn read_body(mut response: reqwest::Response) -> Result<String, Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if chunk.len() > MAX_BODY_BYTES - body.len() {
+            return Err(Error::TooLong);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(body)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+}
+
+/// The error of an unexpected `body`, quoting its start unless it may hold a session id.
+fn undecodable(source: serde_json::Error, api: &Api, body: &str) -> Error {
+    let body = if api.name == AUTH_API && body.contains("sid") {
+        "<withheld>".to_owned()
+    } else {
+        body.chars().take(BODY_EXCERPT_CHARS).collect()
+    };
+    Error::Decode { source, body }
+}
+
+/// Follows redirects on the same host only (DSM can redirect to its HTTPS port), and never
+/// from HTTPS to HTTP: a redirect that keeps the method resends the login form.
+fn same_host_redirects() -> Policy {
+    Policy::custom(|attempt| {
+        let hops = attempt.previous();
+        if hops.len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let safe = hops.last().is_some_and(|from| {
+            from.host_str() == attempt.url().host_str()
+                && (from.scheme() != "https" || attempt.url().scheme() == "https")
+        });
+        if safe {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// `url` for logs and debug output, without the credentials a reverse proxy may need in it.
+pub(crate) fn without_user_info(url: &str) -> String {
+    let Ok(mut url) = Url::parse(url) else {
+        return "<invalid URL>".to_owned();
+    };
+    // Both only fail for URLs without a host, which cannot hold credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.into()
 }
 
 /// Wraps a request failure without its URL: the query carries the session id (`_sid`) and,
@@ -228,7 +310,7 @@ fn transport(error: reqwest::Error) -> Error {
 /// `<url>/webapi` for a DSM URL, rejecting anything that is not an absolute HTTP(S) URL.
 fn webapi_base(url: &str) -> Result<String, Error> {
     let trimmed = url.trim();
-    let valid = reqwest::Url::parse(trimmed)
+    let valid = Url::parse(trimmed)
         .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host());
     if !valid {
         return Err(Error::InvalidUrl(url.to_owned()));

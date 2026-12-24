@@ -1,7 +1,7 @@
-use rdc_engine::Engine;
+use rdc_model::settings::Settings;
 use serde_json::{Value, json};
 
-use super::models::save_path;
+use super::locations::Root;
 
 // Dynamic paths and account identity are inserted only after parsing immutable defaults.
 const DEFAULTS: &str = r#"{
@@ -34,7 +34,7 @@ const DEFAULTS: &str = r#"{
 "outgoing_ports_max":0,"outgoing_ports_min":0,"pex":true,"preallocate_all":false,
 "proxy_auth_enabled":false,"proxy_ip":"0.0.0.0","proxy_password":"",
 "proxy_peer_connections":false,"proxy_port":8080,"proxy_torrents_only":false,
-"proxy_type":0,"proxy_username":"","queueing_enabled":false,"random_port":false,
+"proxy_type":0,"proxy_username":"","queueing_enabled":true,"random_port":false,
 "recheck_completed_torrents":false,"resolve_peer_countries":true,
 "rss_auto_downloading_enabled":false,"rss_max_articles_per_feed":50,
 "rss_processing_enabled":false,"rss_refresh_interval":30,
@@ -55,12 +55,13 @@ const DEFAULTS: &str = r#"{
 "web_ui_session_timeout":3600,"web_ui_upnp":false
 }"#;
 
-pub(super) fn response(engine: &Engine, username: &str) -> Value {
+// `queueing_enabled` tells media managers that they may use `torrents/topPrio`.
+pub(super) fn response(settings: &Settings, username: &str) -> Value {
     let mut value: Value =
         serde_json::from_str(DEFAULTS).expect("constant preference JSON is valid");
-    let path = save_path(&engine.settings());
-    value["save_path"] = json!(path);
-    value["temp_path"] = json!(format!("{path}temp{}", std::path::MAIN_SEPARATOR));
+    let root = Root::new(settings);
+    value["save_path"] = json!(root.path());
+    value["temp_path"] = json!(root.directory("temp"));
     value["web_ui_username"] = json!(username);
     value
 }

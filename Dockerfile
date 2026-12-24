@@ -37,5 +37,5 @@ ENV DATABASE_PATH=/data/db/rd-client.db \
     PUID=1000 \
     PGID=1000
 EXPOSE 6500
-HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 CMD ["/app/rd-client", "healthcheck"]
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 CMD ["/entrypoint.sh", "healthcheck"]
 ENTRYPOINT ["/entrypoint.sh"]

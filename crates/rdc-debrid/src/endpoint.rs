@@ -8,6 +8,10 @@ use crate::error::DebridError;
 use crate::http::ProviderHttp;
 use crate::provider::ProviderConfig;
 
+/// Shortest API key searched for in error texts; real keys are longer, and
+/// replacing a shorter one would garble unrelated words.
+const MIN_REDACTED_KEY_LEN: usize = 8;
+
 /// Where and how to reach one provider API.
 #[derive(Clone)]
 pub(crate) struct Endpoint {
@@ -98,6 +102,35 @@ impl Endpoint {
             )));
         }
         Ok(&self.api_key)
+    }
+
+    /// Removes the API key from the text of `error`: an answer quoted in it
+    /// may repeat the request, and the text is stored and shown to users.
+    pub(crate) fn redact(&self, error: DebridError) -> DebridError {
+        if self.api_key.len() < MIN_REDACTED_KEY_LEN {
+            return error;
+        }
+        let clean = |text: String| {
+            if text.contains(&self.api_key) {
+                text.replace(&self.api_key, "*****")
+            } else {
+                text
+            }
+        };
+        match error {
+            DebridError::RateLimited {
+                message,
+                retry_after,
+            } => DebridError::RateLimited {
+                message: clean(message),
+                retry_after,
+            },
+            DebridError::NotFound(text) => DebridError::NotFound(clean(text)),
+            DebridError::NotConfigured(text) => DebridError::NotConfigured(clean(text)),
+            DebridError::Provider(text) => DebridError::Provider(clean(text)),
+            DebridError::InvalidResponse(text) => DebridError::InvalidResponse(clean(text)),
+            error @ (DebridError::Transport(_) | DebridError::Filter(_)) => error,
+        }
     }
 
     /// Absolute URL of `path` below the API root.

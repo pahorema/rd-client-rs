@@ -1,5 +1,6 @@
 //! Pieces shared by the engines that drive a remote downloader (aria2, Download Station).
 
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,13 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_RETRY_STEP: Duration = Duration::from_secs(1);
 /// How often the local file is looked for after the backend reported completion.
 const FILE_CHECKS: u32 = 10;
+/// Longest wait between two looks at a backend that does not answer, unless the poll interval
+/// is longer.
+const MAX_UNANSWERED_WAIT: Duration = Duration::from_secs(15);
+
+/// After how long a start that keeps failing makes no further attempt; the caller waits for
+/// it, so an unreachable backend must not hold it for long.
+pub(crate) const START_LIMIT: Duration = Duration::from_secs(60);
 
 /// Timing of a remote engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +45,15 @@ impl Default for Timing {
             retry_step: DEFAULT_RETRY_STEP,
         }
     }
+}
+
+/// Why a start ended without a job.
+#[derive(Debug)]
+pub(crate) enum Halt {
+    /// The transfer was cancelled or detached.
+    Stopped,
+    /// It failed for good with this user-visible message.
+    Failed(String),
 }
 
 /// Progress, outcome and cancellation of one remote transfer.
@@ -99,9 +116,23 @@ impl Signals {
         self.detached.load(Ordering::SeqCst)
     }
 
-    /// The start error of a transfer stopped while it was starting.
-    pub(crate) fn stopped(&self) -> StartError {
-        StartError::new(self.stop_message())
+    /// The start error of `halt`; a failure also completes the transfer.
+    pub(crate) fn halted(&self, halt: Halt) -> StartError {
+        match halt {
+            Halt::Stopped => StartError::new(self.stop_message()),
+            Halt::Failed(message) => self.fail(message),
+        }
+    }
+
+    /// Runs `work` until it finishes or the transfer is stopped. Dropping `work` halfway must
+    /// be harmless, so a request that creates a job does not belong here: its answer would be
+    /// lost, and the job with it.
+    pub(crate) async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Result<T, Halt> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(Halt::Stopped),
+            result = work => Ok(result),
+        }
     }
 
     fn stop_message(&self) -> &'static str {
@@ -116,28 +147,33 @@ impl Signals {
         self.progress.send_replace(progress);
     }
 
-    /// Sleeps for `duration`; `false` when the transfer was cancelled meanwhile.
-    pub(crate) async fn sleep(&self, duration: Duration) -> bool {
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => false,
-            () = tokio::time::sleep(duration) => true,
-        }
+    /// Sleeps for `duration`; `Halt::Stopped` when the transfer was stopped meanwhile.
+    pub(crate) async fn sleep(&self, duration: Duration) -> Result<(), Halt> {
+        self.unless_stopped(tokio::time::sleep(duration)).await
     }
+}
 
-    /// Looks for the local file up to ten times, check `n` waiting `n` units of `step` after
-    /// a miss; `None` when the transfer was cancelled meanwhile.
-    pub(crate) async fn wait_for_file(&self, path: &Path, step: Duration) -> Option<bool> {
-        for attempt in 0..FILE_CHECKS {
-            if tokio::fs::try_exists(path).await.unwrap_or(false) {
-                return Some(true);
-            }
-            if !self.sleep(step.saturating_mul(attempt)).await {
-                return None;
-            }
+/// Looks for the local file at `path` up to ten times, check `n` waiting `n` units of `step`
+/// after a miss.
+pub(crate) async fn wait_for_file(path: &Path, step: Duration) -> bool {
+    for attempt in 0..FILE_CHECKS {
+        if tokio::fs::try_exists(path).await.unwrap_or(false) {
+            return true;
         }
-        Some(false)
+        tokio::time::sleep(step.saturating_mul(attempt)).await;
     }
+    false
+}
+
+/// What one look at the backend found.
+#[derive(Debug)]
+pub(crate) enum Look {
+    /// The job is not done yet.
+    Running,
+    /// The backend gave no usable answer, for the reason described; it is asked again.
+    Unanswered(String),
+    /// The transfer is over.
+    Ended(Outcome),
 }
 
 /// A remote transfer that is watched by polling its backend.
@@ -145,21 +181,54 @@ impl Signals {
 pub(crate) trait Polled: Send + Sync + 'static {
     fn signals(&self) -> &Signals;
 
-    /// One look at the backend; `Some` ends the transfer with that outcome.
-    async fn poll(&self) -> Option<Outcome>;
+    /// One look at the backend; dropped halfway when the transfer is stopped.
+    async fn poll(&self) -> Look;
 }
 
-/// Polls `transfer` every `interval` until it reports an outcome or is cancelled.
+/// Polls `transfer` every `interval` until it ends or is stopped.
+///
+/// A backend that does not answer is asked less and less often, down to every 15 seconds, and
+/// reported in the log once. The transfer waits for it without a speed.
+async fn follow(transfer: &impl Polled, interval: Duration) -> Result<(), Halt> {
+    let signals = transfer.signals();
+    let mut wait = interval;
+    let mut answered = true;
+    loop {
+        signals.sleep(wait).await?;
+        match signals.unless_stopped(transfer.poll()).await? {
+            Look::Running => {
+                if !answered {
+                    tracing::info!("The download client answers again");
+                }
+                answered = true;
+                wait = interval;
+            }
+            Look::Unanswered(reason) => {
+                if answered {
+                    tracing::warn!("{reason}; asking again until it answers");
+                    signals.progress.send_modify(|progress| progress.speed = 0);
+                } else {
+                    tracing::debug!("{reason}");
+                }
+                answered = false;
+                wait = wait
+                    .saturating_mul(2)
+                    .min(MAX_UNANSWERED_WAIT.max(interval));
+            }
+            Look::Ended(outcome) => {
+                signals.completion.complete(outcome);
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Follows `transfer` in the background, see [`follow`].
 pub(crate) fn spawn_polling(transfer: Arc<impl Polled>, interval: Duration) {
     let watched = Arc::clone(&transfer);
     let task = tokio::spawn(async move {
-        let signals = transfer.signals();
-        while signals.sleep(interval).await {
-            if let Some(outcome) = transfer.poll().await {
-                signals.completion.complete(outcome);
-                return;
-            }
-        }
+        // A stop has completed the transfer already.
+        let _ = follow(&*transfer, interval).await;
     });
     tokio::spawn(async move {
         if let Err(error) = task.await {
@@ -170,6 +239,37 @@ pub(crate) fn spawn_polling(transfer: Arc<impl Polled>, interval: Duration) {
                 .complete(Err(STOPPED_UNEXPECTEDLY_MESSAGE.to_owned()));
         }
     });
+}
+
+/// A provider link as shown in logs and debug output: only its origin, because whoever has
+/// the whole link can download the file.
+pub(crate) struct Link<'a>(pub(crate) &'a str);
+
+impl fmt::Display for Link<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match reqwest::Url::parse(self.0) {
+            Ok(url) => write!(f, "{}/…", url.origin().ascii_serialization()),
+            Err(_) => f.write_str("an invalid link"),
+        }
+    }
+}
+
+impl fmt::Debug for Link<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{self}\"")
+    }
+}
+
+/// The address of a backend without the credentials a reverse proxy may need in it, for debug
+/// output.
+pub(crate) fn without_user_info(url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(url) else {
+        return "<invalid URL>".to_owned();
+    };
+    // Both only fail for URLs without a host, which cannot hold credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.into()
 }
 
 /// `root/[category/]relative` as the remote host sees it: an absolute part replaces what
@@ -203,6 +303,11 @@ pub(crate) fn remote_parent(path: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use tokio::time::Instant;
+
     use super::*;
 
     #[test]
@@ -263,21 +368,119 @@ mod tests {
     async fn waiting_for_a_file_finds_it_or_gives_up() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("file.mkv");
-        let signals = Signals::new();
-        assert_eq!(
-            signals.wait_for_file(&path, Duration::ZERO).await,
-            Some(false)
-        );
+        assert!(!wait_for_file(&path, Duration::ZERO).await);
         std::fs::write(&path, b"x").expect("file");
+        assert!(wait_for_file(&path, Duration::ZERO).await);
+    }
+
+    /// Answers each poll with the next scripted look, then never again.
+    struct Scripted {
+        signals: Signals,
+        looks: Mutex<VecDeque<Look>>,
+        polled_at: Mutex<Vec<Duration>>,
+        started: Instant,
+    }
+
+    impl Scripted {
+        fn new(looks: impl IntoIterator<Item = Look>) -> Self {
+            Self {
+                signals: Signals::new(),
+                looks: Mutex::new(looks.into_iter().collect()),
+                polled_at: Mutex::default(),
+                started: Instant::now(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Polled for Scripted {
+        fn signals(&self) -> &Signals {
+            &self.signals
+        }
+
+        async fn poll(&self) -> Look {
+            let at = self.started.elapsed();
+            self.polled_at.lock().expect("times").push(at);
+            let look = self.looks.lock().expect("looks").pop_front();
+            match look {
+                Some(look) => look,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_backend_is_asked_less_often_until_it_answers() {
+        let silent = || Look::Unanswered("no answer".to_owned());
+        let transfer = Scripted::new([
+            silent(),
+            silent(),
+            silent(),
+            silent(),
+            silent(),
+            Look::Running,
+            Look::Ended(Ok(())),
+        ]);
+        transfer.signals.report(Progress {
+            bytes_done: 5,
+            bytes_total: 10,
+            speed: 3,
+        });
+
+        follow(&transfer, Duration::from_secs(1))
+            .await
+            .expect("not stopped");
+
+        let polled_at: Vec<u64> = transfer
+            .polled_at
+            .lock()
+            .expect("times")
+            .iter()
+            .map(Duration::as_secs)
+            .collect();
+        // Waits of 1, 2, 4, 8, 15 and 15 seconds, then 1 again after an answer.
+        assert_eq!(polled_at, [1, 3, 7, 15, 30, 45, 46]);
         assert_eq!(
-            signals.wait_for_file(&path, Duration::ZERO).await,
-            Some(true)
+            *transfer.signals.progress.borrow(),
+            Progress {
+                bytes_done: 5,
+                bytes_total: 10,
+                speed: 0
+            }
         );
-        std::fs::remove_file(&path).expect("remove");
-        signals.cancel.cancel();
         assert_eq!(
-            signals.wait_for_file(&path, Duration::from_secs(5)).await,
-            None
+            transfer.signals.completion.subscribe().outcome(),
+            Some(Ok(()))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_poll_the_backend_does_not_answer() {
+        let transfer = Arc::new(Scripted::new([]));
+        let followed = Arc::clone(&transfer);
+        let following =
+            tokio::spawn(async move { follow(&*followed, Duration::from_secs(1)).await });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(transfer.polled_at.lock().expect("times").len(), 1);
+
+        transfer.signals.cancel();
+
+        let ended = following.await.expect("task");
+        assert!(matches!(ended, Err(Halt::Stopped)), "{ended:?}");
+    }
+
+    #[test]
+    fn logged_links_name_only_the_origin() {
+        let link = Link("https://user:pass@dl.example:8443/d/SECRET/file.mkv?token=SECRET");
+        assert_eq!(link.to_string(), "https://dl.example:8443/…");
+        assert_eq!(Link("not a link").to_string(), "an invalid link");
+    }
+
+    #[test]
+    fn backend_addresses_lose_their_credentials() {
+        assert_eq!(
+            without_user_info("http://user:pass@aria2:6800/jsonrpc"),
+            "http://aria2:6800/jsonrpc"
         );
     }
 }

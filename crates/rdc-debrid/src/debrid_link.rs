@@ -12,11 +12,11 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::endpoint::Endpoint;
 use crate::error::DebridError;
-use crate::http::ProviderHttp;
+use crate::http::{ProviderHttp, read_text};
 use crate::json;
 use crate::provider::{AvailableFile, DebridProvider, DebridUser, ProviderConfig, RemoteTorrent};
 use crate::text_rate_limit::classify_add_error;
-use crate::values::{base_name, non_blank};
+use crate::values::{base_name, non_blank, repeated_page};
 
 /// `rd_status_raw` of a torrent the provider no longer knows.
 const DELETED: &str = "deleted";
@@ -80,10 +80,12 @@ impl DebridLink {
     /// reported next page is not after the current one (`-1` on the last
     /// page): Debrid-Link keeps answering out-of-range pages with items.
     /// A page without a torrent list (no content or no `value`) is an
-    /// error, never an empty seedbox.
+    /// error, never an empty seedbox, and so is a page that repeats the
+    /// previous one.
     pub async fn list_torrents(&self) -> Result<Vec<RemoteTorrent>, DebridError> {
         let mut torrents = Vec::new();
         let mut page: i64 = 0;
+        let mut previous_page = None;
         loop {
             let request = self
                 .request(Method::GET, "seedbox/list")?
@@ -97,6 +99,11 @@ impl DebridLink {
                     "Debrid-Link did not return the torrent list".to_owned(),
                 ));
             };
+            let first_id = items.first().and_then(|torrent| torrent.id.clone());
+            if first_id.is_some() && first_id == previous_page {
+                return Err(repeated_page("Debrid-Link"));
+            }
+            previous_page = first_id;
             let full = items.len() >= PAGE_SIZE;
             torrents.extend(items.into_iter().map(SeedboxTorrent::into_remote));
             let next = pagination
@@ -254,8 +261,10 @@ impl DebridLink {
         if status == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        let body = response.text().await?;
-        parse_envelope(status, &body).map(Some)
+        let body = read_text(response).await?;
+        parse_envelope(status, &body)
+            .map(Some)
+            .map_err(|error| self.endpoint.redact(error))
     }
 }
 

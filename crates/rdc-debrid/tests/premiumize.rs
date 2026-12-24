@@ -233,6 +233,29 @@ async fn refused_connections_name_the_cause_but_not_the_api_key() {
 }
 
 #[tokio::test]
+async fn answers_quoting_the_request_do_not_reveal_the_api_key() {
+    let quoted = format!("Cannot GET /account/info?apikey={API_KEY}");
+    for response in [
+        ResponseTemplate::new(502).set_body_string(quoted.clone()),
+        ResponseTemplate::new(200).set_body_string(quoted.clone()),
+        json(&serde_json::json!({"status": "error", "message": quoted}).to_string()),
+    ] {
+        let server = MockServer::start().await;
+        let client =
+            Premiumize::new(&common::config(), common::http()).with_base_url(&server.uri());
+        Mock::given(path("/account/info"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+
+        let text = client.user().await.expect_err("failure").to_string();
+
+        assert!(text.contains("Cannot GET /account/info?apikey="), "{text}");
+        assert!(!text.contains(API_KEY), "{text}");
+    }
+}
+
+#[tokio::test]
 async fn transfers_are_listed_without_sizes_or_files() {
     let (server, client) = client().await;
     Mock::given(method("POST"))

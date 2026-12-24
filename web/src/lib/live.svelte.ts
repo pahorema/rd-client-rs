@@ -1,6 +1,7 @@
 import { auth, torrents as torrentsApi } from './api/index.js';
 import type { DiskSpaceStatus, RateLimitStatus, Torrent } from './api/types.js';
 import { connectEvents } from './events.js';
+import { Latest } from './latest.js';
 
 /**
  * Live server state pushed over the event stream. Every update replaces a value whole, so
@@ -17,33 +18,46 @@ class LiveState {
 export const live = new LiveState();
 
 /**
- * Loads both monitor states. The stream only pushes them when they change, so a change
- * missed while disconnected is only seen this way.
- */
-function refreshMonitors() {
-	torrentsApi
-		.diskSpaceStatus()
-		.then((status) => (live.diskSpace = status))
-		.catch(() => undefined);
-	torrentsApi
-		.rateLimitStatus()
-		.then((status) => (live.rateLimit = status))
-		.catch(() => undefined);
-}
-
-/**
- * Loads the monitor states and subscribes to the event stream.
+ * Subscribes to the event stream and loads the monitor states whenever it opens.
  * Returns a function that unsubscribes and clears the state.
  */
 export function startLive(): () => void {
-	refreshMonitors();
+	// A pushed state supersedes a read still in flight, whose late reply may be older.
+	const diskSpaceReads = new Latest();
+	const rateLimitReads = new Latest();
+
+	function read<T>(reads: Latest, load: () => Promise<T>, apply: (status: T) => void) {
+		const current = reads.next();
+
+		load()
+			.then((status) => {
+				if (current()) {
+					apply(status);
+				}
+			})
+			.catch(() => undefined);
+	}
 
 	const stop = connectEvents({
 		update: (torrents) => (live.torrents = torrents),
-		diskSpaceStatus: (status) => (live.diskSpace = status),
-		rateLimitStatus: (status) => (live.rateLimit = status),
-		reconnected: refreshMonitors,
-		connectionChange: (connected) => (live.connected = connected),
+		diskSpaceStatus: (status) => {
+			diskSpaceReads.next();
+			live.diskSpace = status;
+		},
+		rateLimitStatus: (status) => {
+			rateLimitReads.next();
+			live.rateLimit = status;
+		},
+		connectionChange: (connected) => {
+			live.connected = connected;
+
+			// The stream only pushes the monitor states when they change. Reading them once it
+			// is open leaves no gap in which a change could be missed.
+			if (connected) {
+				read(diskSpaceReads, torrentsApi.diskSpaceStatus, (status) => (live.diskSpace = status));
+				read(rateLimitReads, torrentsApi.rateLimitStatus, (status) => (live.rateLimit = status));
+			}
+		},
 		// A refused stream usually means the session expired; this request
 		// sends the user to the login or setup page when that is the case.
 		rejected: () => void auth.isLoggedIn().catch(() => undefined)
@@ -51,6 +65,8 @@ export function startLive(): () => void {
 
 	return () => {
 		stop();
+		diskSpaceReads.next();
+		rateLimitReads.next();
 		live.torrents = null;
 		live.diskSpace = null;
 		live.rateLimit = null;
