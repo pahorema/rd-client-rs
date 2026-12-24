@@ -111,6 +111,7 @@ impl fmt::Debug for HttpDownload {
 struct Shared {
     url: String,
     file_path: PathBuf,
+    expected_size: Option<u64>,
     config: watch::Receiver<InternalConfig>,
     progress: watch::Sender<Progress>,
     /// Bytes an earlier run had downloaded; set before progress counts them.
@@ -132,11 +133,22 @@ impl HttpDownload {
         file_path: impl Into<PathBuf>,
         config: watch::Receiver<InternalConfig>,
     ) -> Self {
+        Self::with_expected_size(url, file_path, config, None)
+    }
+
+    /// Check the provider's expected size before publishing a replacement file.
+    pub fn with_expected_size(
+        url: impl Into<String>,
+        file_path: impl Into<PathBuf>,
+        config: watch::Receiver<InternalConfig>,
+        expected_size: Option<u64>,
+    ) -> Self {
         let (completion, _) = completion_channel();
         Self {
             shared: Arc::new(Shared {
                 url: url.into(),
                 file_path: file_path.into(),
+                expected_size,
                 config,
                 progress: watch::Sender::new(Progress::default()),
                 resumed: AtomicU64::new(0),
@@ -301,6 +313,9 @@ async fn download(
     let claimed = Partial::claim(&partial_path(&shared.file_path)).await?;
     let partial = slot.insert(Arc::new(claimed));
     let remote = probe::probe(context, url).await?;
+    if let (Some(expected), Some(actual)) = (shared.expected_size, remote.size) {
+        crate::verify::check_size(actual, expected)?;
+    }
     if !transfer::can_continue(context, &remote, partial).await? {
         let chunk_count = context.config().effective_chunk_count();
         *partial = Arc::new(partial.start_over(&remote, chunk_count).await?);
@@ -343,6 +358,9 @@ async fn download(
     };
     if context.cancel.is_cancelled() {
         return Err(TransferError::Cancelled);
+    }
+    if let Some(expected) = shared.expected_size {
+        crate::verify::check_size(size, expected)?;
     }
     partial.move_into_place(&shared.file_path).await?;
     Ok(size)

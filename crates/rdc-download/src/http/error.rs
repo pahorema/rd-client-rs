@@ -45,6 +45,8 @@ pub(crate) enum TransferError {
     },
     #[error("The file changed on the server during the download.")]
     FileChanged,
+    #[error(transparent)]
+    ProviderSize(#[from] crate::VerifyFileSizeError),
     #[error("The download was interrupted: {0}")]
     Interrupted(String),
     #[error("Invalid proxy server {proxy}: {}", describe(.error))]
@@ -92,6 +94,7 @@ impl TransferError {
             | Self::RangeIgnored
             | Self::RangeMismatch { .. }
             | Self::FileChanged
+            | Self::ProviderSize(_)
             | Self::Proxy { .. }
             | Self::InvalidBindAddress(_)
             | Self::Io { .. }
@@ -120,6 +123,7 @@ impl TransferError {
             | Self::HeaderTimeout(_)
             | Self::Incomplete { .. }
             | Self::WrongSize { .. }
+            | Self::ProviderSize(_)
             | Self::Proxy { .. }
             | Self::InvalidBindAddress(_)
             | Self::Cancelled => true,

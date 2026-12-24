@@ -135,7 +135,7 @@ impl Engine {
             .into_owned();
         let transfer = tokio::select! {
             () = cancel.cancelled() => return Err(EngineError::Message("The download was cancelled".to_owned())),
-            result = self.configured_download(&torrent, &download, output.clone(), relative) => result?,
+            result = self.configured_download(&torrent, &download, output.clone(), relative, None) => result?,
         };
         let result = run_speed_probe(&transfer, cancel).await;
         transfer.cancel().await;
