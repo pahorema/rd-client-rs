@@ -25,7 +25,7 @@ const MIN_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// block the provider until the next restart.
 const MAX_RETRY_AFTER: Duration = Duration::from_hours(24);
 
-/// Longest wait between two attempts of a request, before jitter.
+/// Longest wait between two attempts of a request, including jitter.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Longest response body read into memory. The largest answers, listings of
@@ -63,7 +63,9 @@ impl RetryPolicy {
     }
 
     fn delay(self, attempt: u32) -> Duration {
-        self.backoff(attempt).mul_f64(0.75 + fastrand::f64() * 0.5)
+        self.backoff(attempt)
+            .mul_f64(0.75 + fastrand::f64() * 0.5)
+            .min(MAX_RETRY_DELAY)
     }
 }
 
@@ -161,7 +163,7 @@ impl ProviderHttp {
                             None => Ok(response),
                         };
                     }
-                    StatusCode::REQUEST_TIMEOUT => match retry {
+                    StatusCode::REQUEST_TIMEOUT if repeatable => match retry {
                         Some(next) => request = next,
                         None => return Ok(response),
                     },
@@ -385,6 +387,25 @@ mod tests {
             );
             server.verify().await;
         }
+    }
+
+    #[tokio::test]
+    async fn timeout_status_does_not_repeat_a_provider_mutation() {
+        let server = MockServer::start().await;
+        for verb in [Method::POST, Method::PUT, Method::PATCH] {
+            Mock::given(method(verb.as_str()))
+                .respond_with(ResponseTemplate::new(408))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let http = http(Duration::from_secs(5));
+            let response = http
+                .send(http.client().request(verb, server.uri()).body("new torrent"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        }
+        server.verify().await;
     }
 
     #[tokio::test]
