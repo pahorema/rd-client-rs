@@ -5,7 +5,7 @@ use std::time::Duration;
 /// Chunk count used when the configured count is `0` or negative.
 const DEFAULT_CHUNK_COUNT: u64 = 8;
 /// Most chunks a file is split into, so a huge setting cannot exhaust memory planning them.
-const MAX_CHUNK_COUNT: u64 = 1024;
+pub(super) const MAX_CHUNK_COUNT: u64 = 1024;
 /// Most concurrent connections of one download; each may hold a buffer of up to
 /// [`MAX_BUFFER_SIZE`].
 const MAX_PARALLEL_CONNECTIONS: usize = 16;
@@ -15,7 +15,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 1000;
 const MIN_TIMEOUT_MS: u64 = 100;
 /// Shortest wait for response headers.
 const MIN_HEADER_TIMEOUT_MS: u64 = 1000;
-/// Buffer size used when the configured size is `0` or negative.
+/// Buffer memory used when the configured size is `0` or negative.
 const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
 /// Smallest buffer used for reads and writes.
 const MIN_BUFFER_SIZE: usize = 4 * 1024;
@@ -41,7 +41,7 @@ pub struct InternalConfig {
     pub chunk_count: i32,
     /// Per-read timeout in milliseconds; `0` or less means 1000, at least 100.
     pub timeout_ms: i32,
-    /// Read/write buffer of each connection in bytes; `0` or less means 64 KiB.
+    /// Memory each connection buffers writes in, in bytes; `0` or less means 64 KiB.
     pub buffer_size: i32,
     /// Proxy URL every request goes through; blank means a direct connection.
     pub proxy: Option<String>,

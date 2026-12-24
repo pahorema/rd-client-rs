@@ -1,0 +1,635 @@
+//! The file a download is written to until it completes.
+//!
+//! A download that a later run could continue saves a [`Checkpoint`] behind the data of its
+//! partial file while it runs. The data a checkpoint counts is flushed to disk before the
+//! checkpoint is written, so whatever survives a crash or a power loss never claims bytes that
+//! did not.
+//!
+//! All reads and writes go through one handle, on the blocking pool. The handle holds an
+//! advisory lock for as long as the download uses the file, so two downloads (of this or
+//! another process) never write to the same one.
+
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use super::checkpoint::{Checkpoint, FOOTER_LEN, Identity, SLOT_LEN, footer_start};
+use super::error::TransferError;
+use super::plan::{ChunkRange, plan_chunks};
+use super::probe::RemoteFile;
+
+/// Suffix of the file a download is written to until it completes.
+const PARTIAL_SUFFIX: &str = ".download";
+/// Shortest wait between two checkpoints: what a crash costs at most on a fast disk.
+const MIN_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// Longest wait between two checkpoints.
+const MAX_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+/// A checkpoint is followed by a wait this many times as long as saving it took, so a slow disk
+/// spends its time on the download.
+const SAVE_INTERVAL_FACTOR: u32 = 10;
+
+/// The file a download of `target` is written to until it completes: `<target>.download`.
+pub(super) fn partial_path(target: &Path) -> PathBuf {
+    let mut name = OsString::from(target.as_os_str());
+    name.push(PARTIAL_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// An open partial file and how much of each chunk it holds.
+#[derive(Debug)]
+pub(super) struct Partial {
+    path: PathBuf,
+    file: File,
+    plan: Vec<ChunkRange>,
+    /// Bytes of each chunk that were written, from its start.
+    written: Vec<AtomicU64>,
+    /// `None` when no later run could continue this download.
+    identity: Option<Identity>,
+    saved: Mutex<Saved>,
+}
+
+/// The newest checkpoint in the file.
+#[derive(Debug)]
+struct Saved {
+    generation: u64,
+    positions: Vec<u64>,
+    /// The checkpoints were cut off the finished file and must not come back.
+    finished: bool,
+}
+
+impl Partial {
+    /// Opens the partial file an earlier download left at `path` if it can be continued;
+    /// anything else found there is removed. Fails when another download is using the file.
+    pub(super) async fn open(path: &Path) -> Result<Option<Self>, TransferError> {
+        let owned = path.to_owned();
+        blocking(path, move || {
+            if let Ok(file) = OpenOptions::new().read(true).write(true).open(&owned) {
+                lock(&file)?;
+                if let Some(partial) = Self::load(&owned, file) {
+                    return Ok(Some(partial));
+                }
+            }
+            remove_file_if_exists(&owned)?;
+            Ok(None)
+        })
+        .await
+    }
+
+    /// Reads the newest intact checkpoint of `file`, opened from `path`.
+    fn load(path: &Path, mut file: File) -> Option<Self> {
+        // The name must still lead to the locked file, and not through a symlink.
+        let entry = std::fs::symlink_metadata(path).ok()?;
+        if !entry.is_file() || !is_same_file(&entry, &file.metadata().ok()?) {
+            return None;
+        }
+        let footer = entry.len().checked_sub(FOOTER_LEN)?;
+        let mut slots = vec![0; 2 * SLOT_LEN];
+        file.seek(SeekFrom::Start(footer)).ok()?;
+        file.read_exact(&mut slots).ok()?;
+        let checkpoint = slots
+            .as_chunks::<SLOT_LEN>()
+            .0
+            .iter()
+            .filter_map(|slot| Checkpoint::decode(slot))
+            .max_by_key(|checkpoint| checkpoint.generation)?;
+        if footer_start(checkpoint.identity.size) != Some(footer) {
+            return None;
+        }
+        Some(Self {
+            path: path.to_owned(),
+            file,
+            plan: checkpoint.plan()?,
+            written: checkpoint
+                .positions
+                .iter()
+                .copied()
+                .map(AtomicU64::new)
+                .collect(),
+            identity: Some(checkpoint.identity),
+            saved: Mutex::new(Saved {
+                generation: checkpoint.generation,
+                positions: checkpoint.positions,
+                finished: false,
+            }),
+        })
+    }
+
+    /// Creates the partial file of a download of `remote` in up to `chunk_count` chunks,
+    /// replacing whatever is at `path`, and reserves its size when known.
+    pub(super) async fn create(
+        path: &Path,
+        remote: &RemoteFile,
+        chunk_count: u64,
+    ) -> Result<Self, TransferError> {
+        let plan = plan_chunks(remote.size, remote.supports_ranges, chunk_count);
+        let identity = Identity::of(remote);
+        let size = remote.size;
+        let owned = path.to_owned();
+        blocking(path, move || {
+            remove_file_if_exists(&owned)?;
+            // Creating it anew never follows a symlink and never touches a file still in use.
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&owned)?;
+            let mut partial = Self {
+                path: owned,
+                file,
+                written: plan.iter().map(|_| AtomicU64::new(0)).collect(),
+                identity,
+                saved: Mutex::new(Saved {
+                    generation: 0,
+                    positions: vec![0; plan.len()],
+                    finished: false,
+                }),
+                plan,
+            };
+            if let Err(error) = partial.reserve(size) {
+                // The failure to report is the first one.
+                let _ = std::fs::remove_file(&partial.path);
+                return Err(error);
+            }
+            Ok(partial)
+        })
+        .await
+    }
+
+    /// Locks the new file and sets its length.
+    fn reserve(&mut self, size: Option<u64>) -> io::Result<()> {
+        lock(&self.file)?;
+        let with_checkpoints = self
+            .identity
+            .and_then(|identity| footer_start(identity.size))
+            .map(|start| start + FOOTER_LEN);
+        if with_checkpoints.is_some_and(|len| self.file.set_len(len).is_ok()) {
+            return Ok(());
+        }
+        // Without room for checkpoints the file may still fit, as on FAT just below 4 GiB.
+        self.identity = None;
+        size.map_or(Ok(()), |size| self.file.set_len(size))
+    }
+
+    /// The remote file this one can be continued from; `None` when it cannot.
+    pub(super) fn identity(&self) -> Option<&Identity> {
+        self.identity.as_ref()
+    }
+
+    /// Every chunk with the number of bytes written of it.
+    pub(super) fn chunks(&self) -> impl ExactSizeIterator<Item = (ChunkRange, u64)> {
+        self.plan
+            .iter()
+            .zip(&self.written)
+            .map(|(range, written)| (*range, written.load(Ordering::Acquire)))
+    }
+
+    /// Bytes written in all chunks.
+    pub(super) fn received(&self) -> u64 {
+        self.chunks().map(|(_, written)| written).sum()
+    }
+
+    /// Writes `bytes` of chunk `index` at `position` from its start. Blocks.
+    ///
+    /// The bytes of a chunk are written in order, one call at a time.
+    pub(super) fn write_chunk(&self, index: usize, position: u64, bytes: &[u8]) -> io::Result<()> {
+        write_all_at(&self.file, bytes, self.plan[index].start + position)?;
+        self.written[index].store(position + bytes.len() as u64, Ordering::Release);
+        Ok(())
+    }
+
+    /// Reads back `len` bytes from `offset`. Must not run while chunks are written.
+    pub(super) async fn read(
+        self: &Arc<Self>,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, TransferError> {
+        self.blocking(move |partial| {
+            let mut bytes = vec![0; len];
+            let mut file = &partial.file;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        })
+        .await
+    }
+
+    /// Saves checkpoints while the download runs; returns only when that fails.
+    ///
+    /// Such a failure ends the download: the system reports data it could not write to disk
+    /// once, so a later flush would succeed over a damaged file.
+    pub(super) async fn keep_saving(self: &Arc<Self>) -> TransferError {
+        if self.identity.is_none() {
+            return std::future::pending().await;
+        }
+        let mut interval = MIN_SAVE_INTERVAL;
+        loop {
+            tokio::time::sleep(interval).await;
+            let started = Instant::now();
+            if let Err(error) = self.blocking(Self::save).await {
+                return error;
+            }
+            interval = (started.elapsed() * SAVE_INTERVAL_FACTOR)
+                .clamp(MIN_SAVE_INTERVAL, MAX_SAVE_INTERVAL);
+        }
+    }
+
+    /// Saves a checkpoint if anything was written since the last one. Blocks.
+    fn save(&self) -> io::Result<()> {
+        let Some(identity) = self.identity else {
+            return Ok(());
+        };
+        let Some(footer) = footer_start(identity.size) else {
+            return Ok(());
+        };
+        let mut saved = self.lock_saved();
+        let positions: Vec<u64> = self.chunks().map(|(_, written)| written).collect();
+        if saved.finished || positions == saved.positions {
+            return Ok(());
+        }
+        // Flushes the data counted above, and with it the previous checkpoint: the older slot,
+        // overwritten next, is no longer needed.
+        self.file.sync_data()?;
+        let checkpoint = Checkpoint {
+            generation: saved.generation + 1,
+            identity,
+            positions,
+        };
+        let slot = footer + (checkpoint.generation % 2) * SLOT_LEN as u64;
+        write_all_at(&self.file, &checkpoint.encode(), slot)?;
+        saved.generation = checkpoint.generation;
+        saved.positions = checkpoint.positions;
+        Ok(())
+    }
+
+    /// Cuts the finished file to its `size` and flushes it to disk.
+    pub(super) async fn finish(self: &Arc<Self>, size: u64) -> Result<(), TransferError> {
+        self.blocking(move |partial| {
+            // A long download flushes its data while the checkpoints still stand, so a crash
+            // during that costs nothing; a short one never had a checkpoint.
+            let has_checkpoint = partial.lock_saved().generation > 0;
+            if has_checkpoint {
+                partial.save()?;
+            }
+            partial.lock_saved().finished = true;
+            partial.file.set_len(size)?;
+            // The file was pre-sized: regions still in the page cache would read back as zeros
+            // after a power loss, once the file is in place and recorded as complete.
+            partial.file.sync_all()
+        })
+        .await
+    }
+
+    /// Moves the finished file to `target`, then flushes the new directory entry to disk on
+    /// Unix (Windows cannot open a directory to flush it; NTFS journals the rename).
+    pub(super) async fn move_into_place(
+        self: &Arc<Self>,
+        target: &Path,
+    ) -> Result<(), TransferError> {
+        let partial = Arc::clone(self);
+        let owned = target.to_owned();
+        blocking(target, move || {
+            std::fs::rename(&partial.path, &owned)?;
+            partial.unlock();
+            #[cfg(unix)]
+            if let Some(directory) = owned.parent()
+                && let Err(error) = File::open(directory).and_then(|directory| directory.sync_all())
+            {
+                tracing::warn!(
+                    "Unable to flush the new entry of {} to disk: {error}",
+                    owned.display()
+                );
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Ends a download that did not finish. Returns whether the file stays for a later run:
+    /// only when `keep` is set, something was written, and a checkpoint of it could be saved.
+    pub(super) async fn release(self: &Arc<Self>, keep: bool) -> bool {
+        let released = self
+            .blocking(move |partial| {
+                let finished = partial.lock_saved().finished;
+                if keep && !finished && partial.identity.is_some() && partial.received() > 0 {
+                    match partial.save() {
+                        Ok(()) => {
+                            partial.unlock();
+                            return Ok(true);
+                        }
+                        Err(error) => tracing::warn!(
+                            "Unable to keep {} for a later run: {error}",
+                            partial.path.display()
+                        ),
+                    }
+                }
+                let removed = remove_file_if_exists(&partial.path);
+                partial.unlock();
+                removed.map(|()| false)
+            })
+            .await;
+        released.unwrap_or_else(|error| {
+            tracing::warn!("{error}");
+            false
+        })
+    }
+
+    fn lock_saved(&self) -> MutexGuard<'_, Saved> {
+        self.saved.lock().expect("checkpoint lock poisoned")
+    }
+
+    /// Gives up the lock although a save still running may hold on to the handle.
+    fn unlock(&self) {
+        if let Err(error) = self.file.unlock() {
+            // Expected where the filesystem has no locks.
+            tracing::debug!("Unable to unlock {}: {error}", self.path.display());
+        }
+    }
+
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> io::Result<T> + Send + 'static,
+    ) -> Result<T, TransferError> {
+        let partial = Arc::clone(self);
+        blocking(&self.path, move || work(&partial)).await
+    }
+
+    /// A failure to write this file.
+    pub(super) fn error(&self, source: io::Error) -> TransferError {
+        TransferError::io(&self.path, source)
+    }
+}
+
+/// Runs `work` on the blocking pool; its failures concern `path`.
+async fn blocking<T: Send + 'static>(
+    path: &Path,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, TransferError> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result.map_err(|error| TransferError::io(path, error)),
+        Err(error) => Err(TransferError::Interrupted(error.to_string())),
+    }
+}
+
+/// Removes `path` if it exists.
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Locks `file` against other downloads; a filesystem without locks leaves it unguarded.
+fn lock(file: &File) -> io::Result<()> {
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "another download is writing to it",
+        )),
+        Ok(()) | Err(TryLockError::Error(_)) => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+fn is_same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// Windows has no stable way to tell; it does not replace a file that is open either.
+#[cfg(not(unix))]
+fn is_same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.len() == b.len()
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !bytes.is_empty() {
+        match file.seek_write(bytes, offset) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => {
+                bytes = &bytes[written..];
+                offset += written as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::Url;
+    use reqwest::header::HeaderValue;
+
+    use super::*;
+
+    const SIZE: u64 = 10_000;
+
+    fn remote() -> RemoteFile {
+        let link = Url::parse("https://host/file").expect("link");
+        RemoteFile {
+            url: link.clone(),
+            link,
+            size: Some(SIZE),
+            supports_ranges: true,
+            etag: Some(HeaderValue::from_static("\"v1\"")),
+            last_modified: None,
+        }
+    }
+
+    async fn create(path: &Path) -> Arc<Partial> {
+        Arc::new(Partial::create(path, &remote(), 4).await.expect("create"))
+    }
+
+    async fn open(path: &Path) -> Option<Arc<Partial>> {
+        Partial::open(path).await.expect("open").map(Arc::new)
+    }
+
+    fn positions(partial: &Partial) -> Vec<u64> {
+        partial.chunks().map(|(_, written)| written).collect()
+    }
+
+    /// Changes one byte of the file, `back` bytes before its end.
+    fn damage(path: &Path, back: u64) {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("open");
+        let offset = file.metadata().expect("metadata").len() - back;
+        write_all_at(&file, &[0xAA], offset).expect("damage");
+    }
+
+    #[test]
+    fn partial_file_appends_download_suffix() {
+        assert_eq!(
+            partial_path(Path::new("/data/Movie/file.mkv")),
+            PathBuf::from("/data/Movie/file.mkv.download")
+        );
+        assert_eq!(
+            partial_path(Path::new("noext")),
+            PathBuf::from("noext.download")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_file_is_continued_where_it_stopped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("file.download");
+        let partial = create(&path).await;
+        partial.write_chunk(1, 0, &[7; 300]).expect("write");
+        partial.write_chunk(3, 0, &[9; 2500]).expect("write");
+        assert!(partial.release(true).await);
+        drop(partial);
+
+        let reopened = open(&path).await.expect("continued");
+        assert_eq!(positions(&reopened), [0, 300, 0, 2500]);
+        assert_eq!(reopened.received(), 2800);
+        assert_eq!(reopened.read(2700, 100).await.expect("read"), [7; 100]);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_checkpoint_falls_back_to_the_one_before() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("file.download");
+        let partial = create(&path).await;
+        // Odd generations go to the second slot, even ones to the first.
+        partial.write_chunk(0, 0, &[1; 100]).expect("write");
+        partial.save().expect("first checkpoint");
+        partial.write_chunk(0, 100, &[1; 100]).expect("write");
+        assert!(partial.release(true).await);
+        drop(partial);
+
+        damage(&path, 2 * SLOT_LEN as u64);
+        let reopened = open(&path).await.expect("first checkpoint");
+        assert_eq!(positions(&reopened), [100, 0, 0, 0]);
+        // The next checkpoint replaces the damaged one, not the one in use.
+        reopened.write_chunk(0, 100, &[2; 50]).expect("write");
+        assert!(reopened.release(true).await);
+        drop(reopened);
+        let reopened = open(&path).await.expect("second checkpoint");
+        assert_eq!(positions(&reopened), [150, 0, 0, 0]);
+        assert!(reopened.release(true).await);
+        drop(reopened);
+
+        damage(&path, 2 * SLOT_LEN as u64);
+        damage(&path, SLOT_LEN as u64);
+        assert!(open(&path).await.is_none());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn files_without_a_usable_checkpoint_are_removed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("file.download");
+        for content in [vec![], vec![7; 100], vec![7; 100_000]] {
+            std::fs::write(&path, content).expect("stale file");
+            assert!(open(&path).await.is_none());
+            assert!(!path.exists());
+        }
+        let partial = create(&path).await;
+        partial.write_chunk(0, 0, &[1; 100]).expect("write");
+        assert!(partial.release(true).await);
+        let longer = std::fs::metadata(&path).expect("metadata").len() + 4096;
+        partial.file.set_len(longer).expect("resize");
+        drop(partial);
+        assert!(open(&path).await.is_none());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn only_files_worth_continuing_are_kept() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("file.download");
+        let untouched = create(&path).await;
+        assert!(!untouched.release(true).await);
+        assert!(!path.exists());
+
+        let unwanted = create(&path).await;
+        unwanted.write_chunk(0, 0, &[1; 100]).expect("write");
+        assert!(!unwanted.release(false).await);
+        assert!(!path.exists());
+
+        let unranged = RemoteFile {
+            supports_ranges: false,
+            ..remote()
+        };
+        let partial = Partial::create(&path, &unranged, 4).await.expect("create");
+        assert_eq!(std::fs::metadata(&path).expect("metadata").len(), SIZE);
+        partial.write_chunk(0, 0, &[1; 100]).expect("write");
+        assert!(!Arc::new(partial).release(true).await);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_file_in_use_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("file.download");
+        let partial = create(&path).await;
+        let error = Partial::open(&path).await.expect_err("in use");
+        assert!(
+            error
+                .to_string()
+                .ends_with("another download is writing to it"),
+            "{error}"
+        );
+        assert!(path.exists());
+        // Released, it is free at once, even while something still holds the handle.
+        partial.write_chunk(0, 0, &[1; 100]).expect("write");
+        assert!(partial.release(true).await);
+        assert!(open(&path).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_finished_file_holds_the_data_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("file.download");
+        let target = dir.path().join("file");
+        let partial = create(&path).await;
+        for index in 0..4 {
+            partial.write_chunk(index, 0, &[3; 2500]).expect("write");
+            partial.save().expect("checkpoint");
+        }
+        partial.finish(SIZE).await.expect("finish");
+        partial.save().expect("late checkpoint");
+        partial.move_into_place(&target).await.expect("move");
+        assert_eq!(std::fs::read(&target).expect("target"), vec![3; 10_000]);
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_are_replaced_not_followed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("file.download");
+        let elsewhere = dir.path().join("elsewhere");
+        let partial = create(&elsewhere).await;
+        partial.write_chunk(0, 0, &[1; 100]).expect("write");
+        assert!(partial.release(true).await);
+        drop(partial);
+        let before = std::fs::read(&elsewhere).expect("content");
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("symlink");
+
+        assert!(open(&path).await.is_none());
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("symlink");
+        let partial = create(&path).await;
+        partial.write_chunk(0, 0, &[2; 100]).expect("write");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .expect("metadata")
+                .is_file()
+        );
+        assert_eq!(std::fs::read(&elsewhere).expect("content"), before);
+    }
+}

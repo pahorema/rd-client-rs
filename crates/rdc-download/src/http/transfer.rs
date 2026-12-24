@@ -1,71 +1,84 @@
 //! Fetching the chunks of a file into its partial file.
 
 use std::collections::VecDeque;
-use std::ffi::OsString;
-use std::io::{self, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::CONTENT_RANGE;
-use reqwest::{Response, StatusCode};
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
+use reqwest::Response;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use super::checkpoint::Identity;
 use super::connection::{ByteRange, Context};
 use super::error::TransferError;
-use super::plan::{ChunkRange, plan_chunks};
-use super::probe::{RemoteFile, start_from_content_range};
+use super::partial::Partial;
+use super::plan::ChunkRange;
+use super::probe::{RemoteFile, check_answer, fetch_sample};
+use super::writer::ChunkWriter;
 
-/// Retries of one chunk after a passing failure.
+/// Retries of one chunk in a row after passing failures.
 const MAX_CHUNK_RETRIES: u32 = 5;
-/// Longest wait before retrying a chunk.
+/// A request that brought at least this much makes up for the failures before it: a long
+/// transfer may be interrupted often, as long as it advances.
+const RETRY_RESET_BYTES: u64 = 1024 * 1024;
+/// Longest wait before retrying a chunk, unless the server asks for more.
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// The per-read timeout grows by at least this much after each retry.
 const MIN_TIMEOUT_INCREMENT: Duration = Duration::from_secs(1);
-/// Suffix of the file a download is written to until it completes.
-const PARTIAL_SUFFIX: &str = ".download";
+/// Bytes fetched again to check that a partial file belongs to the remote one.
+const SAMPLE_LEN: u64 = 64 * 1024;
 
-/// The file a download of `target` is written to until it completes: `<target>.download`.
-pub(crate) fn partial_path(target: &Path) -> PathBuf {
-    let mut name = OsString::from(target.as_os_str());
-    name.push(PARTIAL_SUFFIX);
-    PathBuf::from(name)
-}
-
-/// Removes `path` if it exists.
-pub(crate) async fn remove_file_if_exists(path: &Path) -> Result<(), TransferError> {
-    match tokio::fs::remove_file(path).await {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            Err(TransferError::io(path, error))
+/// Whether the data in `partial`, left by an earlier run, may continue with data of `remote`:
+/// both describe the same version of the file, and the last bytes written of the most advanced
+/// chunk are what the server sends for them now.
+pub(super) async fn can_continue(
+    context: &Context,
+    remote: &RemoteFile,
+    partial: &Arc<Partial>,
+) -> Result<bool, TransferError> {
+    let same_version = partial
+        .identity()
+        .zip(Identity::of(remote).as_ref())
+        .is_some_and(|(saved, current)| saved.matches(current));
+    let Some((chunk, written)) = partial.chunks().max_by_key(|(_, written)| *written) else {
+        return Ok(false);
+    };
+    if !same_version || written == 0 {
+        return Ok(false);
+    }
+    let end = chunk.start + written;
+    let len = written.min(SAMPLE_LEN);
+    let range = ByteRange {
+        start: end - len,
+        end: Some(end - 1),
+    };
+    let len = usize::try_from(len).unwrap_or(usize::MAX);
+    let local = partial.read(range.start, len).await?;
+    match fetch_sample(context, remote, range, len).await {
+        Ok(served) => Ok(served == local),
+        Err(error) if error.is_transient() || matches!(error, TransferError::Cancelled) => {
+            Err(error)
         }
-        _ => Ok(()),
+        Err(error) => {
+            tracing::debug!("Unable to compare the partial file with the server's: {error}");
+            Ok(false)
+        }
     }
 }
 
-/// Downloads `remote` into `partial` and returns the final size in bytes.
+/// Downloads what is missing of `remote` into `partial` and returns the final size in bytes.
 ///
 /// When a multi-connection attempt fails with a passing error before any byte arrived, the
-/// whole file is fetched once more over a single connection.
-pub(crate) async fn fetch_file(
+/// whole file is fetched once more over a single connection, into a new file at `path`.
+pub(super) async fn fetch_file(
     context: &Arc<Context>,
     remote: &RemoteFile,
-    partial: &Path,
+    path: &Path,
+    partial: &mut Arc<Partial>,
 ) -> Result<u64, TransferError> {
-    let chunk_count = context.config().effective_chunk_count();
-    let chunks = plan_chunks(remote.size, remote.supports_ranges, chunk_count);
-    let multi_connection = chunks.len() > 1;
-    prepare_file(partial, remote.size).await?;
-    tracing::debug!(
-        "Downloading {} ({:?} bytes, ranges: {}) in {} chunk(s)",
-        remote.url,
-        remote.size,
-        remote.supports_ranges,
-        chunks.len()
-    );
-    match fetch_chunks(context, remote, partial, chunks, Connections::Configured).await {
+    let multi_connection = partial.chunks().len() > 1;
+    match fetch_chunks(context, remote, partial, Connections::Configured).await {
         Ok(()) => {}
         Err(error)
             if multi_connection
@@ -76,65 +89,14 @@ pub(crate) async fn fetch_file(
             tracing::warn!(
                 "Multi-connection download failed ({error}), retrying over a single connection"
             );
-            prepare_file(partial, remote.size).await?;
-            context.reset_received();
-            let single = plan_chunks(remote.size, remote.supports_ranges, 1);
-            fetch_chunks(context, remote, partial, single, Connections::Single).await?;
+            *partial = Arc::new(Partial::create(path, remote, 1).await?);
+            fetch_chunks(context, remote, partial, Connections::Single).await?;
         }
         Err(error) => return Err(error),
     }
-    let received = context.received();
-    let file = OpenOptions::new()
-        .write(true)
-        .open(partial)
-        .await
-        .map_err(|error| TransferError::io(partial, error))?;
-    if remote.size.is_none() {
-        file.set_len(received)
-            .await
-            .map_err(|error| TransferError::io(partial, error))?;
-    }
-    // The file is pre-sized: regions still in the page cache would read back as zeros after
-    // a power loss, once the file is in place and recorded as complete.
-    file.sync_all()
-        .await
-        .map_err(|error| TransferError::io(partial, error))?;
-    Ok(remote.size.unwrap_or(received))
-}
-
-/// Moves the finished `partial` file to `target`, then flushes the new directory entry to
-/// disk on Unix (Windows cannot open a directory to flush it; NTFS journals the rename).
-pub(crate) async fn move_into_place(partial: &Path, target: &Path) -> Result<(), TransferError> {
-    tokio::fs::rename(partial, target)
-        .await
-        .map_err(|error| TransferError::io(target, error))?;
-    #[cfg(unix)]
-    if let Some(directory) = target.parent() {
-        let synced = match File::open(directory).await {
-            Ok(directory) => directory.sync_all().await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = synced {
-            tracing::warn!(
-                "Unable to flush the new entry of {} to disk: {error}",
-                target.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Creates (or truncates) the partial file and reserves `size` bytes when known.
-async fn prepare_file(partial: &Path, size: Option<u64>) -> Result<(), TransferError> {
-    let file = File::create(partial)
-        .await
-        .map_err(|error| TransferError::io(partial, error))?;
-    if let Some(size) = size {
-        file.set_len(size)
-            .await
-            .map_err(|error| TransferError::io(partial, error))?;
-    }
-    Ok(())
+    let size = remote.size.unwrap_or_else(|| partial.received());
+    partial.finish(size).await?;
+    Ok(size)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,44 +106,57 @@ enum Connections {
     Single,
 }
 
-/// Fetches `chunks` with bounded concurrency; the first failure stops the others.
+/// Fetches the unfinished chunks of `partial` with bounded concurrency while saving checkpoints.
+///
+/// The first failure stops all of them, with one exception: a chunk that keeps failing while
+/// others advance may be one connection more than the server serves. It goes back in line and
+/// the download continues over the connections that work.
 async fn fetch_chunks(
     context: &Arc<Context>,
     remote: &RemoteFile,
-    partial: &Path,
-    chunks: Vec<ChunkRange>,
+    partial: &Arc<Partial>,
     connections: Connections,
 ) -> Result<(), TransferError> {
     let attempt = context.cancel.child_token();
+    let chunks = partial.chunks();
     let ranged = chunks.len() > 1;
     let timeout = context.config().read_timeout();
     let mut pending: VecDeque<Chunk> = chunks
-        .into_iter()
-        .map(|range| Chunk {
+        .enumerate()
+        .map(|(index, (range, position))| Chunk {
+            index,
             range,
-            position: 0,
+            position,
             failures: 0,
             timeout,
             ranged,
+            through_link: false,
         })
+        .filter(|chunk| chunk.remaining() != Some(0))
         .collect();
     let mut running = JoinSet::new();
+    let mut accepted = match connections {
+        Connections::Configured => usize::MAX,
+        Connections::Single => 1,
+    };
     let mut config = context.config.clone();
     let mut config_open = true;
     let mut failure = None;
+    let saving = partial.keep_saving();
+    tokio::pin!(saving);
     loop {
         if failure.is_none() {
-            let limit = match connections {
-                Connections::Configured => config.borrow().effective_parallel_connections(),
-                Connections::Single => 1,
-            };
+            let limit = config
+                .borrow()
+                .effective_parallel_connections()
+                .min(accepted);
             while running.len() < limit
                 && let Some(chunk) = pending.pop_front()
             {
                 let worker = ChunkWorker {
                     context: Arc::clone(context),
                     remote: remote.clone(),
-                    partial: partial.to_owned(),
+                    partial: Arc::clone(partial),
                     cancel: attempt.clone(),
                 };
                 running.spawn(worker.run(chunk));
@@ -190,17 +165,32 @@ async fn fetch_chunks(
         if running.is_empty() {
             break;
         }
-        tokio::select! {
-            Some(joined) = running.join_next() => {
-                let result = joined.unwrap_or_else(|error| Err(TransferError::Interrupted(error.to_string())));
-                if let Err(error) = result
-                    && failure.is_none()
+        let error = tokio::select! {
+            Some(joined) = running.join_next() => match joined {
+                Ok(Ok(())) => continue,
+                Ok(Err((chunk, error)))
+                    if failure.is_none()
+                        && error.is_retryable()
+                        && !running.is_empty()
+                        && context.received() > 0 =>
                 {
-                    failure = Some(error);
-                    attempt.cancel();
+                    accepted = running.len();
+                    tracing::debug!("Continuing over {accepted} connection(s): {error}");
+                    pending.push_front(Chunk { failures: 0, ..chunk });
+                    continue;
                 }
+                Ok(Err((_, error))) => error,
+                Err(error) => TransferError::Interrupted(error.to_string()),
+            },
+            error = &mut saving, if failure.is_none() => error,
+            changed = config.changed(), if config_open => {
+                config_open = changed.is_ok();
+                continue;
             }
-            changed = config.changed(), if config_open => config_open = changed.is_ok(),
+        };
+        if failure.is_none() {
+            failure = Some(error);
+            attempt.cancel();
         }
     }
     failure.map_or(Ok(()), Err)
@@ -217,14 +207,18 @@ enum Fetched {
 /// Progress of one chunk.
 #[derive(Debug, Clone, Copy)]
 struct Chunk {
+    index: usize,
     range: ChunkRange,
     /// Bytes of the range written so far.
     position: u64,
+    /// Failures in a row.
     failures: u32,
     /// Current per-read timeout.
     timeout: Duration,
     /// Whether the chunk is one of several, so even its first request names its range.
     ranged: bool,
+    /// Whether requests go to the original link instead of the address it redirected to.
+    through_link: bool,
 }
 
 impl Chunk {
@@ -238,16 +232,19 @@ impl Chunk {
 struct ChunkWorker {
     context: Arc<Context>,
     remote: RemoteFile,
-    partial: PathBuf,
+    partial: Arc<Partial>,
     cancel: CancellationToken,
 }
 
 impl ChunkWorker {
-    /// Fetches the chunk, retrying passing failures when the server serves ranges.
-    async fn run(self, mut chunk: Chunk) -> Result<(), TransferError> {
+    /// Fetches the chunk, retrying passing failures when it can continue where it stopped.
+    /// A failure comes with the chunk as far as it got.
+    async fn run(self, mut chunk: Chunk) -> Result<(), (Chunk, TransferError)> {
         let base_timeout = chunk.timeout;
         let increment = base_timeout.max(MIN_TIMEOUT_INCREMENT);
+        let max_timeout = base_timeout + increment * MAX_CHUNK_RETRIES;
         loop {
+            let started_at = chunk.position;
             let error = match self.fetch(&mut chunk).await {
                 Ok(Fetched::Paused) => continue,
                 Ok(Fetched::Finished) => match chunk.remaining() {
@@ -260,23 +257,31 @@ impl ChunkWorker {
                 Err(error) => error,
             };
             if self.cancel.is_cancelled() {
-                return Err(TransferError::Cancelled);
+                return Err((chunk, TransferError::Cancelled));
             }
-            if !(error.is_retryable()
-                && self.remote.supports_ranges
-                && chunk.failures < MAX_CHUNK_RETRIES)
-            {
-                return Err(error);
+            if error.is_refusal() && !chunk.through_link && self.remote.url != self.remote.link {
+                // The address behind a redirect may have expired: follow the link again.
+                chunk.through_link = true;
+                continue;
+            }
+            if chunk.position - started_at >= RETRY_RESET_BYTES {
+                chunk.failures = 0;
+            }
+            let resumable = self.remote.supports_ranges || chunk.position == 0;
+            if !(error.is_retryable() && resumable && chunk.failures < MAX_CHUNK_RETRIES) {
+                return Err((chunk, error));
             }
             chunk.failures += 1;
-            let delay = backoff(base_timeout, chunk.failures);
+            let delay = backoff(base_timeout, chunk.failures).max(error.retry_after());
             tracing::debug!(
                 "Chunk at {} failed ({error}), retry {} in {delay:?}",
                 chunk.range.start,
                 chunk.failures
             );
-            Context::sleep(&self.cancel, delay).await?;
-            chunk.timeout += increment;
+            if let Err(cancelled) = Context::sleep(&self.cancel, delay).await {
+                return Err((chunk, cancelled));
+            }
+            chunk.timeout = (chunk.timeout + increment).min(max_timeout);
         }
     }
 
@@ -286,41 +291,39 @@ impl ChunkWorker {
         if chunk.remaining() == Some(0) {
             return Ok(Fetched::Finished);
         }
-        let offset = chunk.range.start + chunk.position;
         // A chunk names its range when it is one of several or continues a previous request
         // (open-ended when the size is unknown).
         let range = (chunk.ranged || chunk.position > 0).then_some(ByteRange {
-            start: offset,
+            start: chunk.range.start + chunk.position,
             end: chunk.range.end,
         });
-        let validator = self.remote.validator.as_ref();
+        let url = if chunk.through_link {
+            &self.remote.link
+        } else {
+            &self.remote.url
+        };
         let mut response = self
             .context
-            .get(&self.remote.url, range, validator, &self.cancel)
+            .get(url, range, self.remote.validator(), &self.cancel)
             .await?;
-        if range.is_some() {
-            check_range(&response, offset, validator.is_some())?;
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(&self.partial)
-            .await
-            .map_err(|error| self.io_error(error))?;
-        file.seek(SeekFrom::Start(offset))
-            .await
-            .map_err(|error| self.io_error(error))?;
-        let mut writer =
-            BufWriter::with_capacity(self.context.config().effective_buffer_size(), file);
+        check_answer(&response, range, &self.remote)?;
+        let mut writer = ChunkWriter::new(
+            Arc::clone(&self.partial),
+            chunk.index,
+            chunk.position,
+            self.context.config().effective_buffer_size(),
+            chunk.remaining(),
+        );
         let result = self.copy_body(&mut response, &mut writer, chunk).await;
         // Bytes counted in `chunk.position` must reach the file before anything else happens.
-        writer.flush().await.map_err(|error| self.io_error(error))?;
+        writer.finish().await?;
         result
     }
 
     async fn copy_body(
         &self,
         response: &mut Response,
-        writer: &mut BufWriter<File>,
+        writer: &mut ChunkWriter,
         chunk: &mut Chunk,
     ) -> Result<Fetched, TransferError> {
         loop {
@@ -335,58 +338,26 @@ impl ChunkWorker {
             if remaining == Some(0) {
                 return Ok(Fetched::Finished);
             }
-            let read = tokio::time::timeout(chunk.timeout, response.chunk());
-            let bytes = match Context::cancellable(&self.cancel, read).await? {
-                Err(_) => return Err(TransferError::ReadTimeout(chunk.timeout)),
-                Ok(Err(error)) => return Err(TransferError::Http(error)),
-                Ok(Ok(None)) => return Ok(Fetched::Finished),
-                Ok(Ok(Some(bytes))) => bytes,
+            let Some(bytes) = Context::next_bytes(response, chunk.timeout, &self.cancel).await?
+            else {
+                return Ok(Fetched::Finished);
             };
-            let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            let take = remaining.map_or(length, |remaining| remaining.min(length));
-            let end = usize::try_from(take).unwrap_or(bytes.len());
-            writer
-                .write_all(&bytes[..end])
-                .await
-                .map_err(|error| self.io_error(error))?;
-            chunk.position += take;
-            self.context.add_received(take);
+            let bytes = bytes.as_ref();
+            // A server may send more than it was asked for.
+            let len = remaining
+                .and_then(|remaining| usize::try_from(remaining).ok())
+                .map_or(bytes.len(), |remaining| remaining.min(bytes.len()));
+            writer.write(&bytes[..len]).await?;
+            let taken = len as u64;
+            chunk.position += taken;
+            self.context.add_received(taken);
             let limit = self.context.config.borrow().max_speed;
-            let wait = self.context.throttle.reserve(take, limit);
+            let wait = self.context.throttle.reserve(taken, limit);
             if !wait.is_zero() {
                 Context::sleep(&self.cancel, wait).await?;
             }
         }
     }
-
-    fn io_error(&self, error: io::Error) -> TransferError {
-        TransferError::io(&self.partial, error)
-    }
-}
-
-/// Checks that the answer to a request for the bytes from `offset` starts there: a partial
-/// response must say so in `Content-Range`, and a whole-file response is only usable from the
-/// first byte. `validated` says whether the request carried `If-Range`, so a whole-file answer
-/// means the file changed.
-fn check_range(response: &Response, offset: u64, validated: bool) -> Result<(), TransferError> {
-    if response.status() != StatusCode::PARTIAL_CONTENT {
-        return match offset {
-            0 => Ok(()),
-            _ if validated => Err(TransferError::FileChanged),
-            _ => Err(TransferError::RangeIgnored),
-        };
-    }
-    let content_range = response
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|value| value.to_str().ok());
-    if content_range.and_then(start_from_content_range) == Some(offset) {
-        return Ok(());
-    }
-    Err(TransferError::RangeMismatch {
-        offset,
-        content_range: content_range.map(str::to_owned),
-    })
 }
 
 /// A random delay in `[0, min(10 s, base · 2^(failures − 1))]`.
@@ -402,18 +373,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_file_appends_download_suffix() {
-        assert_eq!(
-            partial_path(Path::new("/data/Movie/file.mkv")),
-            PathBuf::from("/data/Movie/file.mkv.download")
-        );
-        assert_eq!(
-            partial_path(Path::new("noext")),
-            PathBuf::from("noext.download")
-        );
-    }
-
-    #[test]
     fn backoff_window_doubles_and_is_capped() {
         let base = Duration::from_millis(100);
         for _ in 0..200 {
@@ -421,13 +380,5 @@ mod tests {
             assert!(backoff(base, 3) <= Duration::from_millis(400));
             assert!(backoff(Duration::from_secs(5), 5) <= MAX_BACKOFF);
         }
-    }
-
-    #[tokio::test]
-    async fn removing_a_missing_file_succeeds() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        remove_file_if_exists(&dir.path().join("absent"))
-            .await
-            .expect("no error");
     }
 }
