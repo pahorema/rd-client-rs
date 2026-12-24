@@ -11,7 +11,7 @@ use rdc_model::{DownloadInfo, RemoteFile, TorrentFinishedAction, settings::Setti
 use tokio::fs;
 
 pub(super) const HASH: &str = "0123456789012345678901234567890123456789";
-const HASH_TWO: &str = "1123456789012345678901234567890123456789";
+pub(super) const HASH_TWO: &str = "1123456789012345678901234567890123456789";
 
 pub(super) async fn fixture() -> (TestEngine, FakeDownloadFactory) {
     let fake = FakeDebridProvider::default();

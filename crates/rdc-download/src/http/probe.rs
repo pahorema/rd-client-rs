@@ -6,7 +6,7 @@ use reqwest::header::{
     ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, HeaderName,
     HeaderValue, LAST_MODIFIED,
 };
-use reqwest::{Response, Url};
+use reqwest::{Response, StatusCode, Url};
 
 use super::connection::{ByteRange, Context};
 use super::error::{TransferError, is_transient_status};
@@ -24,14 +24,25 @@ const FIRST_BYTE: ByteRange = ByteRange {
 /// What the probe learned about the remote file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemoteFile {
+    /// The address the download was asked for.
+    pub(crate) link: Url,
     /// Address after redirects; every chunk is fetched from here.
     pub(crate) url: Url,
     /// Size in bytes; `None` when unknown.
     pub(crate) size: Option<u64>,
     pub(crate) supports_ranges: bool,
+    /// The strong entity tag of the file.
+    pub(crate) etag: Option<HeaderValue>,
+    pub(crate) last_modified: Option<HeaderValue>,
+}
+
+impl RemoteFile {
     /// Validator ranged requests send as `If-Range`, so a file that changes between requests
-    /// is answered in full rather than spliced from two versions.
-    pub(crate) validator: Option<HeaderValue>,
+    /// is answered in full rather than spliced from two versions: the strong `ETag`, else
+    /// `Last-Modified`.
+    pub(crate) fn validator(&self) -> Option<&HeaderValue> {
+        self.etag.as_ref().or(self.last_modified.as_ref())
+    }
 }
 
 /// Probes `url` with a `Range: bytes=0-0` request.
@@ -39,46 +50,115 @@ pub(crate) struct RemoteFile {
 /// Servers that refuse the range request are asked again without it. Probes failing on a
 /// passing condition (a timeout, a dropped connection, throttling, overload) are retried up
 /// to three times.
-pub(crate) async fn probe(context: &Context, url: &Url) -> Result<RemoteFile, TransferError> {
+pub(crate) async fn probe(context: &Context, link: &Url) -> Result<RemoteFile, TransferError> {
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match probe_once(context, url).await {
+        match probe_once(context, link).await {
             Err(error) if worth_retrying(&error) && attempt <= MAX_PROBE_RETRIES => {
-                let delay = (context.config().read_timeout() * attempt).min(MAX_PROBE_RETRY_DELAY);
-                tracing::debug!("Probe of {url} failed ({error}), retrying in {delay:?}");
-                Context::sleep(&context.cancel, delay).await?;
+                wait_before_retry(context, &error, attempt).await?;
             }
             result => return result,
         }
     }
 }
 
+/// Fetches the bytes of `range` from `remote` to compare them with a copy, retrying like the
+/// probe.
+pub(crate) async fn fetch_sample(
+    context: &Context,
+    remote: &RemoteFile,
+    range: ByteRange,
+    len: usize,
+) -> Result<Vec<u8>, TransferError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match fetch_sample_once(context, remote, range, len).await {
+            Err(error) if worth_retrying(&error) && attempt <= MAX_PROBE_RETRIES => {
+                wait_before_retry(context, &error, attempt).await?;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn fetch_sample_once(
+    context: &Context,
+    remote: &RemoteFile,
+    range: ByteRange,
+    len: usize,
+) -> Result<Vec<u8>, TransferError> {
+    let cancel = &context.cancel;
+    let mut response = context
+        .get(&remote.url, Some(range), remote.validator(), cancel)
+        .await?;
+    check_answer(&response, Some(range), remote)?;
+    let timeout = context.config().read_timeout();
+    let mut sample = Vec::with_capacity(len);
+    while sample.len() < len {
+        let Some(bytes) = Context::next_bytes(&mut response, timeout, cancel).await? else {
+            break;
+        };
+        let bytes = bytes.as_ref();
+        sample.extend_from_slice(&bytes[..bytes.len().min(len - sample.len())]);
+    }
+    Ok(sample)
+}
+
+async fn wait_before_retry(
+    context: &Context,
+    error: &TransferError,
+    attempt: u32,
+) -> Result<(), TransferError> {
+    let delay = (context.config().read_timeout() * attempt)
+        .min(MAX_PROBE_RETRY_DELAY)
+        .max(error.retry_after());
+    tracing::debug!("Probe failed ({error}), retrying in {delay:?}");
+    Context::sleep(&context.cancel, delay).await
+}
+
 /// Whether a failed probe may succeed when sent again; a redirect the client could not
 /// follow (no target, or too many hops) will not.
 fn worth_retrying(error: &TransferError) -> bool {
     match error {
-        TransferError::Status(status) => !status.is_redirection() && is_transient_status(*status),
+        TransferError::Status { status, .. } => {
+            !status.is_redirection() && is_transient_status(*status)
+        }
         TransferError::Http(error) if error.is_redirect() => false,
         error => error.is_transient(),
     }
 }
 
-async fn probe_once(context: &Context, url: &Url) -> Result<RemoteFile, TransferError> {
+fn throttled(error: &TransferError) -> bool {
+    matches!(
+        error,
+        TransferError::Status {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            ..
+        }
+    ) || !error.retry_after().is_zero()
+}
+
+async fn probe_once(context: &Context, link: &Url) -> Result<RemoteFile, TransferError> {
     let cancel = &context.cancel;
-    match context.get(url, Some(FIRST_BYTE), None, cancel).await {
-        Ok(response) => Ok(describe(&response)),
+    match context.get(link, Some(FIRST_BYTE), None, cancel).await {
+        Ok(response) => Ok(describe(link, &response)),
+        // A cooldown applies to the plain GET too. Hand it back to the
+        // cancellable retry loop instead of trying to bypass the range.
+        Err(error) if throttled(&error) => Err(error),
         // Some servers refuse range requests (403, 404, 416, 503…) although the file
         // downloads fine without one.
-        Err(TransferError::Status(status)) if !status.is_redirection() => {
-            let plain = describe(&context.get(url, None, None, cancel).await?);
+        Err(TransferError::Status { status, .. }) if !status.is_redirection() => {
+            let plain = describe(link, &context.get(link, None, None, cancel).await?);
             if !(status.is_server_error() || is_transient_status(status)) {
                 return Ok(plain);
             }
             // A passing server error says nothing about range support: ask once more.
-            match context.get(url, Some(FIRST_BYTE), None, cancel).await {
-                Ok(response) => Ok(describe(&response)),
+            match context.get(link, Some(FIRST_BYTE), None, cancel).await {
+                Ok(response) => Ok(describe(link, &response)),
                 Err(TransferError::Cancelled) => Err(TransferError::Cancelled),
+                Err(error) if throttled(&error) => Err(error),
                 Err(_) => Ok(plain),
             }
         }
@@ -86,23 +166,78 @@ async fn probe_once(context: &Context, url: &Url) -> Result<RemoteFile, Transfer
     }
 }
 
-fn describe(response: &Response) -> RemoteFile {
-    let (size, supports_ranges) = size_and_range_support(response.headers());
+fn describe(link: &Url, response: &Response) -> RemoteFile {
+    let headers = response.headers();
+    let (size, supports_ranges) = size_and_range_support(headers);
     RemoteFile {
+        link: link.clone(),
         url: response.url().clone(),
         size,
         supports_ranges,
-        validator: range_validator(response.headers()),
+        etag: strong_etag(headers).cloned(),
+        last_modified: headers.get(LAST_MODIFIED).cloned(),
     }
 }
 
-/// A strong `ETag`, else `Last-Modified`: `If-Range` does not accept weak entity tags.
-fn range_validator(headers: &HeaderMap) -> Option<HeaderValue> {
+/// The `ETag` unless it is weak: `If-Range` does not accept those.
+fn strong_etag(headers: &HeaderMap) -> Option<&HeaderValue> {
     headers
         .get(ETAG)
         .filter(|tag| !tag.as_bytes().starts_with(b"W/"))
-        .or_else(|| headers.get(LAST_MODIFIED))
-        .cloned()
+}
+
+/// Checks that `response` carries what was asked for, the bytes from the start of `range` on or
+/// (`None`) the whole file, and that it comes from the version of the file the probe saw.
+pub(crate) fn check_answer(
+    response: &Response,
+    range: Option<ByteRange>,
+    remote: &RemoteFile,
+) -> Result<(), TransferError> {
+    let headers = response.headers();
+    if response.status() == StatusCode::PARTIAL_CONTENT {
+        return range.map_or(Ok(()), |range| check_partial(headers, range.start, remote));
+    }
+    // `If-Range` turns the answer into the whole file when the file changed.
+    if range.is_some()
+        && let Some(validator) = remote.validator()
+        && strong_etag(headers).or(headers.get(LAST_MODIFIED)) != Some(validator)
+    {
+        return Err(TransferError::FileChanged);
+    }
+    if range.is_some_and(|range| range.start > 0) {
+        return Err(TransferError::RangeIgnored);
+    }
+    // An error page sent as a success must not pass for the start of the file.
+    match (remote.size, response.content_length()) {
+        (Some(expected), Some(actual)) if actual != expected => {
+            Err(TransferError::WrongSize { expected, actual })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks that a partial response starts at `offset` of the file the probe saw.
+fn check_partial(
+    headers: &HeaderMap,
+    offset: u64,
+    remote: &RemoteFile,
+) -> Result<(), TransferError> {
+    let content_range = header_text(headers, &CONTENT_RANGE);
+    if content_range.and_then(start_from_content_range) != Some(offset) {
+        return Err(TransferError::RangeMismatch {
+            offset,
+            content_range: content_range.map(str::to_owned),
+        });
+    }
+    let total = content_range.and_then(total_from_content_range);
+    let resized = total.is_some() && remote.size.is_some() && total != remote.size;
+    let retagged = strong_etag(headers)
+        .zip(remote.etag.as_ref())
+        .is_some_and(|(tag, known)| tag != known);
+    if resized || retagged {
+        return Err(TransferError::FileChanged);
+    }
+    Ok(())
 }
 
 /// Reads the file size and range support from probe response headers.
@@ -143,7 +278,7 @@ fn total_from_content_range(value: &str) -> Option<u64> {
 }
 
 /// Extracts the first byte position from a `Content-Range` value like `bytes 100-199/1234`.
-pub(crate) fn start_from_content_range(value: &str) -> Option<u64> {
+fn start_from_content_range(value: &str) -> Option<u64> {
     let rest = value.trim().strip_prefix("bytes")?;
     let (start, _) = rest.split_once('-')?;
     start.trim().parse().ok()
@@ -221,16 +356,57 @@ mod tests {
         assert_eq!(start_from_content_range("items 0-0/10"), None);
     }
 
+    fn remote(map: &HeaderMap) -> RemoteFile {
+        let link = Url::parse("https://host/file").expect("link");
+        RemoteFile {
+            url: link.clone(),
+            link,
+            size: Some(1234),
+            supports_ranges: true,
+            etag: strong_etag(map).cloned(),
+            last_modified: map.get(LAST_MODIFIED).cloned(),
+        }
+    }
+
     #[test]
     fn ranges_are_validated_by_a_strong_etag_or_the_modification_date() {
         let date = "Wed, 21 Oct 2015 07:28:00 GMT";
-        let strong = headers(&[(ETAG, "\"v1\""), (LAST_MODIFIED, date)]);
+        let strong = remote(&headers(&[(ETAG, "\"v1\""), (LAST_MODIFIED, date)]));
         assert_eq!(
-            range_validator(&strong),
-            Some(HeaderValue::from_static("\"v1\""))
+            strong.validator(),
+            Some(&HeaderValue::from_static("\"v1\""))
         );
-        let weak = headers(&[(ETAG, "W/\"v1\""), (LAST_MODIFIED, date)]);
-        assert_eq!(range_validator(&weak), Some(HeaderValue::from_static(date)));
-        assert_eq!(range_validator(&headers(&[(ETAG, "W/\"v1\"")])), None);
+        let weak = remote(&headers(&[(ETAG, "W/\"v1\""), (LAST_MODIFIED, date)]));
+        assert_eq!(weak.validator(), Some(&HeaderValue::from_static(date)));
+        let unusable = remote(&headers(&[(ETAG, "W/\"v1\"")]));
+        assert_eq!(unusable.validator(), None);
+    }
+
+    #[test]
+    fn partial_answers_must_come_from_the_probed_version() {
+        let known = remote(&headers(&[(ETAG, "\"v1\"")]));
+        let check = |pairs: &[(HeaderName, &str)]| check_partial(&headers(pairs), 100, &known);
+        let range = "bytes 100-199/1234";
+        assert!(check(&[(CONTENT_RANGE, range), (ETAG, "\"v1\"")]).is_ok());
+        assert!(check(&[(CONTENT_RANGE, range)]).is_ok());
+        assert!(check(&[(CONTENT_RANGE, "bytes 100-199/*")]).is_ok());
+        assert!(matches!(
+            check(&[(CONTENT_RANGE, range), (ETAG, "\"v2\"")]),
+            Err(TransferError::FileChanged)
+        ));
+        assert!(matches!(
+            check(&[(CONTENT_RANGE, "bytes 100-199/1235")]),
+            Err(TransferError::FileChanged)
+        ));
+        for wrong in [None, Some("bytes 0-99/1234"), Some("bytes */1234")] {
+            let pairs: Vec<_> = wrong
+                .map(|range| (CONTENT_RANGE, range))
+                .into_iter()
+                .collect();
+            assert!(matches!(
+                check(&pairs),
+                Err(TransferError::RangeMismatch { .. })
+            ));
+        }
     }
 }

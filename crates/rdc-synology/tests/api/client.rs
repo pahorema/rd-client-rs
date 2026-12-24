@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rdc_synology::{Client, Error};
+use rdc_synology::{Client, Credentials, Error};
 use serde_json::json;
 use wiremock::matchers::{
     body_string_contains, header, method, path, query_param, query_param_is_missing,
@@ -209,6 +209,78 @@ async fn malformed_body_is_reported_with_the_raw_text() {
 }
 
 #[tokio::test]
+async fn long_unexpected_bodies_are_quoted_as_an_excerpt() {
+    let server = MockServer::start().await;
+    Mock::given(path("/webapi/query.cgi"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("é".repeat(1000)))
+        .mount(&server)
+        .await;
+
+    let error = Client::connect(&server.uri()).await.unwrap_err();
+
+    let Error::Decode { body, .. } = &error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(body.chars().count(), 300);
+}
+
+#[tokio::test]
+async fn unreadable_logins_do_not_reveal_the_session_id() {
+    let server = MockServer::start().await;
+    mount_info(&server).await;
+    // A numeric id is not what the client expects.
+    Mock::given(method("POST"))
+        .respond_with(ok(&json!({"sid": 987_654_321})))
+        .mount(&server)
+        .await;
+    let client = Client::connect(&server.uri()).await.unwrap();
+
+    let error = client.login("user", "pass").await.unwrap_err();
+
+    assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+    assert!(!error.to_string().contains("987654321"), "{error}");
+}
+
+#[tokio::test]
+async fn redirects_to_another_host_do_not_receive_the_password() {
+    let server = MockServer::start().await;
+    mount_info(&server).await;
+    // The same server under another host name stands for a foreign one.
+    let foreign = format!("{}/webapi/entry.cgi", server.uri()).replace("127.0.0.1", "localhost");
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", foreign.as_str()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = Client::connect(&server.uri()).await.unwrap();
+
+    let error = client.login("user", "pass").await.unwrap_err();
+
+    assert!(matches!(error, Error::UnexpectedStatus(307)), "{error:?}");
+}
+
+#[tokio::test]
+async fn redirects_on_the_same_host_are_followed() {
+    let server = MockServer::start().await;
+    mount_info(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/webapi/entry.cgi"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/moved/entry.cgi"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/moved/entry.cgi"))
+        .and(body_string_contains("passwd=pass"))
+        .respond_with(ok(&json!({"sid": SID})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = Client::connect(&server.uri()).await.unwrap();
+
+    client.login("user", "pass").await.unwrap();
+}
+
+#[tokio::test]
 async fn error_details_are_kept() {
     let server = MockServer::start().await;
     mount_info(&server).await;
@@ -259,6 +331,18 @@ async fn transport_errors_hide_the_session_id() {
     assert!(!message.contains(SID), "{message}");
     assert!(!format!("{error:?}").contains(SID), "{error:?}");
     assert!(message.contains("timed out"), "{message}");
+}
+
+#[tokio::test]
+async fn debug_output_hides_credentials_in_the_url() {
+    let server = MockServer::start().await;
+    mount_info(&server).await;
+    let url = server.uri().replace("http://", "http://proxy:hunter2@");
+
+    let client = Client::connect(&url).await.unwrap();
+
+    let debug = format!("{client:?} {:?}", Credentials::new(url, "user", "pass"));
+    assert!(!debug.contains("hunter2"), "{debug}");
 }
 
 #[test]

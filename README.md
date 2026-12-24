@@ -24,6 +24,8 @@ and similar tools can use it as a regular torrent client.
 - Download finished files with the internal multi-connection downloader, an
   [aria2](https://aria2.github.io/) instance, Synology Download Station, or as
   symlinks into a mounted provider drive (rclone and similar).
+- Continue interrupted internal HTTP downloads after a restart, including
+  after an unclean shutdown, when the server supports byte ranges.
 - Unpack RAR (including multi-volume sets) and ZIP archives after download.
 - Retry failed torrents and downloads automatically, remove torrents from the
   provider and/or the client when they finish, run a program on completion.
@@ -125,6 +127,28 @@ protection).
 `rd-client healthcheck` checks the running server; the Docker image uses it as
 its health check.
 
+### Interrupted downloads
+
+Keep the download directory on persistent storage, not just the database.
+The internal downloader periodically checkpoints flushed byte ranges inside
+`<filename>.download`. Leave this file beside its destination across restarts.
+It can appear larger than the final file because of preallocation and checkpoint
+data. The checkpoint data is removed before the finished file is published.
+
+Resuming requires a known length and HTTP range support. The downloader checks
+the remote identity and re-reads a sample before resuming; if it cannot establish
+a match, it starts again. Without a reliable server validator, this cannot detect
+every possible change to a remote file. Explicit cancellation is different from
+shutdown: it discards the partial transfer.
+
+### Live updates
+
+`GET /Api/Events` continues to send full `update` events. With `?delta=1`,
+the first event and any addition, removal, reorder or skipped revision send a
+full `update`. A `patch` is a JSON array of **complete replacement rows** by
+`torrentId`, not a list of field changes. On reconnect discard any old patch
+base and wait for `update`. Unchanged lists produce no delta traffic.
+
 ## Sonarr, Radarr and other tools
 
 Add a **qBittorrent** download client:
@@ -168,6 +192,25 @@ Release binaries for Linux (static), macOS and Windows are attached to each
 [GitHub release](https://github.com/pahorema/rd-client-rs/releases), with
 signed build provenance: check an archive with
 `gh attestation verify <archive> --repo pahorema/rd-client-rs`.
+
+### Reproducible benchmarks
+
+Run one at a time on an otherwise idle machine. All workloads use synthetic
+data and local services; no provider credentials are needed.
+
+```sh
+cargo test --release -p rdc-server --lib library_updates -- --ignored --nocapture
+cargo test --release -p rdc-server --lib large_file_set -- --ignored --nocapture
+cargo test --release -p rdc-server --test qbittorrent large_library_benchmark -- --ignored --nocapture
+RDC_BENCH_DIR="$PWD/target" RDC_BENCH_MIB=128 RDC_BENCH_RUNS=5 \
+  cargo test --release -p rdc-download --test http_throughput -- --ignored --nocapture
+(cd web && bun scripts/benchmark-feed.ts)
+```
+
+The HTTP benchmark includes a loopback server and disk flushes; choose a
+directory on the filesystem you want to measure. Its memory and CPU figures
+include the server. The web benchmark measures JSON parsing and merging,
+not rendering.
 
 ## Credits
 

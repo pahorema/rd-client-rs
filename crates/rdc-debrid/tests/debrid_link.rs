@@ -238,6 +238,31 @@ async fn listing_stops_on_the_last_page_the_api_reports() {
 }
 
 #[tokio::test]
+async fn a_listing_that_repeats_its_first_page_is_an_error() {
+    let server = MockServer::start().await;
+    // Without pagination details only a page that is not full ends the listing.
+    let page: Vec<Value> = (0..50)
+        .map(|index| seedbox_torrent(&format!("a{index}")))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/seedbox/list"))
+        .respond_with(ok(&json!(page)))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let error = client(&server)
+        .list_torrents()
+        .await
+        .expect_err("the page is ignored");
+
+    assert!(
+        matches!(error, DebridError::InvalidResponse(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn listing_without_a_torrent_list_is_an_error() {
     for response in [ResponseTemplate::new(204), ok(&Value::Null)] {
         let server = MockServer::start().await;

@@ -73,6 +73,7 @@ async fn root_and_normalized_base_prefix_share_handlers_and_error_bodies() {
     for path in ["/api/example", "/downloads/client/API/EXAMPLE"] {
         let response = request(app.clone(), path).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(text(response).await, "details are preserved");
     }
     assert_eq!(text(request(app.clone(), "/api/mount").await).await, "");

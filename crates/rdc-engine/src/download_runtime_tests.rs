@@ -65,6 +65,36 @@ async fn unknown_total_uses_provider_size_and_control_calls_reach_the_backend() 
 }
 
 #[tokio::test]
+async fn restored_bytes_contribute_to_progress_but_not_to_session_totals() {
+    let test = TestEngine::new().await.unwrap();
+    let mut backend = crate::test_download::TestDownload::new(false);
+    backend.restored = 750;
+    let backend = Arc::new(backend);
+    let transfer = Transfer::new(backend.clone(), PathBuf::new(), None, 1000, false);
+    let id = uuid::Uuid::new_v4();
+    test.engine.inner.registry.downloads.lock().unwrap().insert(
+        id,
+        Arc::new(ActiveDownload {
+            torrent_id: uuid::Uuid::new_v4(),
+            kind: DownloadClient::Internal,
+            engine: Arc::new(transfer),
+            last_bytes: AtomicU64::new(0),
+        }),
+    );
+    for done in [750, 800, 800, 1000] {
+        backend.progress.send_replace(Progress {
+            bytes_done: done,
+            bytes_total: 1000,
+            speed: 5,
+        });
+        assert_eq!(test.engine.download_stats(id).bytes_done, done);
+        assert_eq!(test.engine.session_downloaded_bytes(), done - 750);
+    }
+    test.engine.shutdown().await;
+    assert_eq!(test.engine.session_downloaded_bytes(), 250);
+}
+
+#[tokio::test]
 async fn successful_internal_completion_checks_the_expected_file_size() {
     let dir = tempfile::tempdir().expect("directory");
     let output = dir.path().join("file.bin");
@@ -216,6 +246,65 @@ async fn remote_adoption_keeps_the_existing_target_but_fresh_remote_starts_repla
         assert!(!output.exists());
         transfer.cancel().await;
     }
+    test.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_internal_replacement_preserves_the_published_file() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let test = TestEngine::new().await.unwrap();
+    let (torrent, mut download) = metadata(DownloadClient::Internal);
+    download.link = Some(format!("{}/expired", server.uri()));
+    let (_, output, _) = test.engine.output_paths(&torrent, &download).await.unwrap();
+    fs::write(&output, b"published").await.unwrap();
+    let transfer = test
+        .engine
+        .prepare_download(&torrent, &download)
+        .await
+        .unwrap();
+    transfer.start().await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), transfer.completion().wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("404"), "{error}");
+    assert_eq!(fs::read(output).await.unwrap(), b"published");
+    test.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn wrong_provider_size_never_replaces_a_published_file() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"short"))
+        .mount(&server)
+        .await;
+    let test = TestEngine::new().await.unwrap();
+    let (mut torrent, mut download) = metadata(DownloadClient::Internal);
+    torrent.set_files(&[RemoteFile {
+        path: "file.bin".into(),
+        bytes: 1_000_000,
+        ..RemoteFile::default()
+    }]);
+    download.link = Some(format!("{}/file.bin", server.uri()));
+    let (_, output, _) = test.engine.output_paths(&torrent, &download).await.unwrap();
+    fs::write(&output, b"published").await.unwrap();
+    let transfer = test
+        .engine
+        .prepare_download(&torrent, &download)
+        .await
+        .unwrap();
+    transfer.start().await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), transfer.completion().wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("outside the expected range"), "{error}");
+    assert_eq!(fs::read(output).await.unwrap(), b"published");
     test.engine.shutdown().await;
 }
 

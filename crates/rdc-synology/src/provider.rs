@@ -2,11 +2,16 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
-use crate::{Client, DEFAULT_TIMEOUT, Error, Session};
+use crate::client::without_user_info;
+use crate::{ApiError, Client, DEFAULT_TIMEOUT, Error, Session};
+
+/// How long a refused login is not repeated. DSM blocks an address after ten failed logins
+/// within five minutes by default, for everything running on this host.
+const REFUSED_LOGIN_PAUSE: Duration = Duration::from_secs(60);
 
 /// DSM address and account a session is opened for.
 #[derive(Clone, PartialEq, Eq)]
@@ -37,7 +42,7 @@ impl Credentials {
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credentials")
-            .field("url", &self.url)
+            .field("url", &without_user_info(&self.url))
             .field("account", &self.account)
             .field("password", &"<redacted>")
             .finish()
@@ -53,6 +58,10 @@ impl fmt::Debug for Credentials {
 /// ([`Error::is_session_error`]) calls [`SessionProvider::invalidate`] with the failed
 /// session and then asks for a fresh one.
 ///
+/// When DSM refuses the credentials, every caller gets that refusal for a minute before they
+/// are sent again, as DSM blocks hosts with too many failed logins. Changed credentials are
+/// tried at once.
+///
 /// Cheap to clone; clones share the cached session.
 #[derive(Debug, Clone)]
 pub struct SessionProvider {
@@ -62,13 +71,34 @@ pub struct SessionProvider {
 #[derive(Debug)]
 struct Inner {
     timeout: Duration,
-    current: Mutex<Option<Shared>>,
+    current: Mutex<Login>,
 }
 
-#[derive(Debug)]
-struct Shared {
-    credentials: Credentials,
-    session: Session,
+/// Outcome of the latest login.
+#[derive(Debug, Default)]
+enum Login {
+    /// There is none, or it does not matter any more.
+    #[default]
+    None,
+    Open {
+        credentials: Credentials,
+        session: Session,
+    },
+    Refused {
+        credentials: Credentials,
+        error: ApiError,
+        /// From when on the credentials may be sent again.
+        until: Instant,
+    },
+}
+
+impl Login {
+    /// Ends an open session on DSM, best-effort, and forgets the login.
+    async fn close(&mut self) {
+        if let Self::Open { session, .. } = std::mem::take(self) {
+            logout_quietly(&session).await;
+        }
+    }
 }
 
 impl Default for SessionProvider {
@@ -88,7 +118,7 @@ impl SessionProvider {
         Self {
             inner: Arc::new(Inner {
                 timeout,
-                current: Mutex::new(None),
+                current: Mutex::default(),
             }),
         }
     }
@@ -98,44 +128,65 @@ impl SessionProvider {
     ///
     /// # Errors
     ///
-    /// Any [`Error`] of [`Client::connect_with_timeout`] or [`Client::login`]; nothing is
-    /// cached then, so the next call tries again.
+    /// Any [`Error`] of [`Client::connect_with_timeout`] or [`Client::login`]. A refusal of the
+    /// credentials is repeated for a minute without asking DSM; after any other error the next
+    /// call tries again.
     pub async fn session(&self, credentials: &Credentials) -> Result<Session, Error> {
         let mut current = self.inner.current.lock().await;
-        if let Some(shared) = current.as_ref()
-            && shared.credentials == *credentials
-        {
-            return Ok(shared.session.clone());
+        match &*current {
+            Login::Open {
+                credentials: used,
+                session,
+            } if used == credentials => return Ok(session.clone()),
+            Login::Refused {
+                credentials: used,
+                error,
+                until,
+            } if used == credentials && Instant::now() < *until => {
+                return Err(error.clone().into());
+            }
+            _ => {}
         }
-        if let Some(stale) = current.take() {
-            logout_quietly(&stale.session).await;
-        }
+        current.close().await;
         let client = Client::connect_with_timeout(&credentials.url, self.inner.timeout).await?;
-        let session = client
+        match client
             .login(&credentials.account, &credentials.password)
-            .await?;
-        *current = Some(Shared {
-            credentials: credentials.clone(),
-            session: session.clone(),
-        });
-        Ok(session)
+            .await
+        {
+            Ok(session) => {
+                *current = Login::Open {
+                    credentials: credentials.clone(),
+                    session: session.clone(),
+                };
+                Ok(session)
+            }
+            Err(Error::Api(error)) if error.is_login_refused() => {
+                *current = Login::Refused {
+                    credentials: credentials.clone(),
+                    error: error.clone(),
+                    until: Instant::now() + REFUSED_LOGIN_PAUSE,
+                };
+                Err(error.into())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Drops the shared session (logging it out, best-effort) so the next
     /// [`SessionProvider::session`] logs in again.
     ///
     /// Pass the session that just failed: when another caller already replaced it, the
-    /// current session is kept. `None` drops whatever session is cached.
+    /// current session is kept. `None` drops whatever session is cached, and a remembered
+    /// refusal too.
     pub async fn invalidate(&self, failed: Option<&Session>) {
         let mut current = self.inner.current.lock().await;
-        let is_current = current
-            .as_ref()
-            .is_some_and(|shared| failed.is_none_or(|failed| *failed == shared.session));
-        if !is_current {
-            return;
-        }
-        if let Some(stale) = current.take() {
-            logout_quietly(&stale.session).await;
+        let outdated = match (&*current, failed) {
+            (_, None) => true,
+            (Login::Open { session, .. }, Some(failed)) => session == failed,
+            (Login::None | Login::Refused { .. }, Some(_)) => false,
+        };
+        if outdated {
+            current.close().await;
         }
     }
 }
@@ -151,3 +202,32 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<SessionProvider>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::AUTH_API;
+
+    #[tokio::test]
+    async fn a_refusal_is_only_remembered_for_a_while() {
+        let provider = SessionProvider::new();
+        // An invalid URL fails a new login without a request, unlike the remembered refusal.
+        let credentials = Credentials::new("not a url", "user", "pass");
+        let refused = |until| Login::Refused {
+            credentials: credentials.clone(),
+            error: ApiError::new(AUTH_API, "login", 6, 400),
+            until,
+        };
+
+        *provider.inner.current.lock().await = refused(Instant::now() + REFUSED_LOGIN_PAUSE);
+        let remembered = provider.session(&credentials).await.unwrap_err();
+        *provider.inner.current.lock().await = refused(Instant::now());
+        let asked_again = provider.session(&credentials).await.unwrap_err();
+
+        assert_eq!(remembered.api_code(), Some(400));
+        assert!(
+            matches!(asked_again, Error::InvalidUrl(_)),
+            "{asked_again:?}"
+        );
+    }
+}

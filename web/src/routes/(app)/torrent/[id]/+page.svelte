@@ -49,6 +49,7 @@
 	let retryOpen = $state(false);
 	let settingsOpen = $state(false);
 	let retryDownloadId = $state<string | null>(null);
+	let tab = $state('general');
 	const expanded = new SvelteSet<string>();
 
 	const torrentId = $derived(page.params.id ?? '');
@@ -197,7 +198,8 @@
 		</div>
 	</div>
 
-	<Tabs.Root value="general">
+	<!-- Files and downloads can be long lists: they are only rendered while their tab is open. -->
+	<Tabs.Root bind:value={tab}>
 		<Tabs.List>
 			<Tabs.Trigger value="general">General</Tabs.Trigger>
 			<Tabs.Trigger value="files">Files ({torrent.files.length})</Tabs.Trigger>
@@ -294,165 +296,172 @@
 		</Tabs.Content>
 
 		<Tabs.Content value="files">
-			<div class="overflow-hidden rounded-xl border">
-				<Table.Root>
-					<Table.Header>
-						<Table.Row>
-							<Table.Head class="w-16">ID</Table.Head>
-							<Table.Head>Path</Table.Head>
-							<Table.Head class="text-right">Size</Table.Head>
-							<Table.Head class="w-24 text-center">Selected</Table.Head>
-						</Table.Row>
-					</Table.Header>
-					<Table.Body>
-						{#each torrent.files as file (file.id)}
+			{#if tab === 'files'}
+				<div class="overflow-hidden rounded-xl border">
+					<Table.Root>
+						<Table.Header>
 							<Table.Row>
-								<Table.Cell class="tabular-nums">{file.id}</Table.Cell>
-								<Table.Cell class="break-all whitespace-normal">{file.path}</Table.Cell>
-								<Table.Cell class="text-right tabular-nums">{formatSize(file.bytes)}</Table.Cell>
-								<Table.Cell class="text-center">
-									{#if file.selected}
-										<CheckIcon class="inline size-4 text-green-600" aria-label="Selected" />
-									{:else}
-										<XIcon class="inline size-4 text-muted-foreground" aria-label="Not selected" />
-									{/if}
-								</Table.Cell>
+								<Table.Head class="w-16">ID</Table.Head>
+								<Table.Head>Path</Table.Head>
+								<Table.Head class="text-right">Size</Table.Head>
+								<Table.Head class="w-24 text-center">Selected</Table.Head>
 							</Table.Row>
-						{:else}
-							<Table.Row>
-								<Table.Cell colspan={4} class="py-8 text-center text-muted-foreground">
-									The provider has not reported any files yet.
-								</Table.Cell>
-							</Table.Row>
-						{/each}
-					</Table.Body>
-				</Table.Root>
-			</div>
+						</Table.Header>
+						<Table.Body>
+							{#each torrent.files as file (file.id)}
+								<Table.Row>
+									<Table.Cell class="tabular-nums">{file.id}</Table.Cell>
+									<Table.Cell class="break-all whitespace-normal">{file.path}</Table.Cell>
+									<Table.Cell class="text-right tabular-nums">{formatSize(file.bytes)}</Table.Cell>
+									<Table.Cell class="text-center">
+										{#if file.selected}
+											<CheckIcon class="inline size-4 text-green-600" aria-label="Selected" />
+										{:else}
+											<XIcon
+												class="inline size-4 text-muted-foreground"
+												aria-label="Not selected"
+											/>
+										{/if}
+									</Table.Cell>
+								</Table.Row>
+							{:else}
+								<Table.Row>
+									<Table.Cell colspan={4} class="py-8 text-center text-muted-foreground">
+										The provider has not reported any files yet.
+									</Table.Cell>
+								</Table.Row>
+							{/each}
+						</Table.Body>
+					</Table.Root>
+				</div>
+			{/if}
 		</Tabs.Content>
 
 		<Tabs.Content value="downloads">
-			<div class="overflow-hidden rounded-xl border">
-				<Table.Root>
-					<Table.Header>
-						<Table.Row>
-							<Table.Head class="w-8"></Table.Head>
-							<Table.Head>Link</Table.Head>
-							<Table.Head class="text-right">Size</Table.Head>
-							<Table.Head>Status</Table.Head>
-						</Table.Row>
-					</Table.Header>
-					<Table.Body>
-						{#each torrent.downloads as download (download.downloadId)}
-							<!-- The whole row toggles for pointer users; the button serves keyboards and screen readers. -->
-							<Table.Row class="cursor-pointer" onclick={() => toggle(download)}>
-								<Table.Cell>
-									<Button
-										variant="ghost"
-										size="icon-sm"
-										aria-expanded={expanded.has(download.downloadId)}
-										aria-label="Show details"
-										onclick={(event: MouseEvent) => {
-											event.stopPropagation();
-											toggle(download);
-										}}
-									>
-										{#if expanded.has(download.downloadId)}
-											<ChevronDownIcon />
-										{:else}
-											<ChevronRightIcon />
-										{/if}
-									</Button>
-								</Table.Cell>
-								<Table.Cell class="break-all whitespace-normal">
-									{decodeUrl(download.link ?? download.path)}
-								</Table.Cell>
-								<Table.Cell class="text-right tabular-nums"
-									>{download.size != null ? formatSize(download.size) : ''}</Table.Cell
-								>
-								<Table.Cell class={download.error ? 'text-destructive' : ''}>
-									{downloadStatusText(download)}
-								</Table.Cell>
+			{#if tab === 'downloads'}
+				<div class="overflow-hidden rounded-xl border">
+					<Table.Root>
+						<Table.Header>
+							<Table.Row>
+								<Table.Head class="w-8"><span class="sr-only">Details</span></Table.Head>
+								<Table.Head>Link</Table.Head>
+								<Table.Head class="text-right">Size</Table.Head>
+								<Table.Head>Status</Table.Head>
 							</Table.Row>
-							{#if expanded.has(download.downloadId)}
-								<Table.Row class="hover:bg-transparent">
-									<Table.Cell></Table.Cell>
-									<Table.Cell colspan={3} class="whitespace-normal">
-										<div class="grid gap-4 py-2 lg:grid-cols-2">
-											<dl class="grid gap-2 text-sm sm:grid-cols-[auto_1fr] sm:gap-x-6">
-												{#if download.error}{@render item('Error', download.error)}{/if}
-												<dt class="text-muted-foreground">Unrestricted link</dt>
-												<dd class="break-all">
-													{#if download.link}
-														<ExternalLink href={download.link}
-															>{decodeUrl(download.link)}</ExternalLink
-														>
-													{/if}
-												</dd>
-												{@render item('Provider link', download.path)}
-												{#if download.downloadStarted && !download.downloadFinished && !download.completed}
-													{@render item(
-														'Transferred',
-														`${formatSize(download.bytesDone)} / ${formatSize(download.bytesTotal)} (${formatSpeed(download.speed)})`
-													)}
-												{/if}
-												{@render item(
-													'Retry count',
-													`${download.retryCount} / ${torrent.downloadRetryAttempts}`
-												)}
-											</dl>
-											<dl class="grid gap-2 text-sm sm:grid-cols-[auto_1fr] sm:gap-x-6">
-												{@render item('Added', formatDateTime(download.added) || '(not yet)')}
-												{@render item(
-													'Download queued',
-													formatDateTime(download.downloadQueued) || '(not yet)'
-												)}
-												{@render item(
-													'Download started',
-													formatDateTime(download.downloadStarted) || '(not yet)'
-												)}
-												{@render item(
-													'Download finished',
-													formatDateTime(download.downloadFinished) || '(not yet)'
-												)}
-												{@render item(
-													'Unpacking queued',
-													formatDateTime(download.unpackingQueued) || '(not yet)'
-												)}
-												{@render item(
-													'Unpacking started',
-													formatDateTime(download.unpackingStarted) || '(not yet)'
-												)}
-												{@render item(
-													'Unpacking finished',
-													formatDateTime(download.unpackingFinished) || '(not yet)'
-												)}
-												{@render item(
-													'Completed',
-													formatDateTime(download.completed) || '(not yet)'
-												)}
-											</dl>
-										</div>
+						</Table.Header>
+						<Table.Body>
+							{#each torrent.downloads as download (download.downloadId)}
+								<!-- The whole row toggles for pointer users; the button serves keyboards and screen readers. -->
+								<Table.Row class="cursor-pointer" onclick={() => toggle(download)}>
+									<Table.Cell>
 										<Button
-											size="sm"
-											variant="outline"
-											onclick={() => (retryDownloadId = download.downloadId)}
+											variant="ghost"
+											size="icon-sm"
+											aria-expanded={expanded.has(download.downloadId)}
+											aria-label="Details of {decodeUrl(download.link ?? download.path)}"
+											onclick={(event: MouseEvent) => {
+												event.stopPropagation();
+												toggle(download);
+											}}
 										>
-											<RotateCcwIcon />
-											Retry download
+											{#if expanded.has(download.downloadId)}
+												<ChevronDownIcon />
+											{:else}
+												<ChevronRightIcon />
+											{/if}
 										</Button>
 									</Table.Cell>
+									<Table.Cell class="break-all whitespace-normal">
+										{decodeUrl(download.link ?? download.path)}
+									</Table.Cell>
+									<Table.Cell class="text-right tabular-nums"
+										>{download.size != null ? formatSize(download.size) : ''}</Table.Cell
+									>
+									<Table.Cell class={download.error ? 'text-destructive' : ''}>
+										{downloadStatusText(download)}
+									</Table.Cell>
 								</Table.Row>
-							{/if}
-						{:else}
-							<Table.Row>
-								<Table.Cell colspan={4} class="py-8 text-center text-muted-foreground">
-									No downloads yet.
-								</Table.Cell>
-							</Table.Row>
-						{/each}
-					</Table.Body>
-				</Table.Root>
-			</div>
+								{#if expanded.has(download.downloadId)}
+									<Table.Row class="hover:bg-transparent">
+										<Table.Cell></Table.Cell>
+										<Table.Cell colspan={3} class="whitespace-normal">
+											<div class="grid gap-4 py-2 lg:grid-cols-2">
+												<dl class="grid gap-2 text-sm sm:grid-cols-[auto_1fr] sm:gap-x-6">
+													{#if download.error}{@render item('Error', download.error)}{/if}
+													<dt class="text-muted-foreground">Unrestricted link</dt>
+													<dd class="break-all">
+														{#if download.link}
+															<ExternalLink href={download.link}
+																>{decodeUrl(download.link)}</ExternalLink
+															>
+														{/if}
+													</dd>
+													{@render item('Provider link', download.path)}
+													{#if download.downloadStarted && !download.downloadFinished && !download.completed}
+														{@render item(
+															'Transferred',
+															`${formatSize(download.bytesDone)} / ${formatSize(download.bytesTotal)} (${formatSpeed(download.speed)})`
+														)}
+													{/if}
+													{@render item(
+														'Retry count',
+														`${download.retryCount} / ${torrent.downloadRetryAttempts}`
+													)}
+												</dl>
+												<dl class="grid gap-2 text-sm sm:grid-cols-[auto_1fr] sm:gap-x-6">
+													{@render item('Added', formatDateTime(download.added) || '(not yet)')}
+													{@render item(
+														'Download queued',
+														formatDateTime(download.downloadQueued) || '(not yet)'
+													)}
+													{@render item(
+														'Download started',
+														formatDateTime(download.downloadStarted) || '(not yet)'
+													)}
+													{@render item(
+														'Download finished',
+														formatDateTime(download.downloadFinished) || '(not yet)'
+													)}
+													{@render item(
+														'Unpacking queued',
+														formatDateTime(download.unpackingQueued) || '(not yet)'
+													)}
+													{@render item(
+														'Unpacking started',
+														formatDateTime(download.unpackingStarted) || '(not yet)'
+													)}
+													{@render item(
+														'Unpacking finished',
+														formatDateTime(download.unpackingFinished) || '(not yet)'
+													)}
+													{@render item(
+														'Completed',
+														formatDateTime(download.completed) || '(not yet)'
+													)}
+												</dl>
+											</div>
+											<Button
+												size="sm"
+												variant="outline"
+												onclick={() => (retryDownloadId = download.downloadId)}
+											>
+												<RotateCcwIcon />
+												Retry download
+											</Button>
+										</Table.Cell>
+									</Table.Row>
+								{/if}
+							{:else}
+								<Table.Row>
+									<Table.Cell colspan={4} class="py-8 text-center text-muted-foreground">
+										No downloads yet.
+									</Table.Cell>
+								</Table.Row>
+							{/each}
+						</Table.Body>
+					</Table.Root>
+				</div>
+			{/if}
 		</Tabs.Content>
 	</Tabs.Root>
 
