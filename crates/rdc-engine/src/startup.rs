@@ -2,8 +2,8 @@
 
 use crate::EngineError;
 use jiff::Timestamp;
-use rdc_model::settings::Settings;
-use rdc_store::Store;
+use rdc_model::{Download, settings::Settings};
+use rdc_store::{Store, StoreError};
 
 pub(crate) async fn repair(store: &Store, settings: &Settings) -> Result<(), EngineError> {
     tracing::debug!(
@@ -13,48 +13,65 @@ pub(crate) async fn repair(store: &Store, settings: &Settings) -> Result<(), Eng
         unpack_limit = settings.general.unpack_limit,
         "loaded engine settings"
     );
-    let now = Some(Timestamp::now());
     for torrent in store.torrents().list_incomplete().await? {
-        for download in torrent.downloads {
-            if download.completed.is_some() {
-                continue;
-            }
-            // Finish transitions that older versions or a crash stored only in part.
-            if download.error.is_some() || download.unpacking_finished.is_some() {
-                store
-                    .downloads()
-                    .update_completed(download.download_id, now)
-                    .await?;
-                continue;
-            }
-            if download.download_finished.is_some() && download.unpacking_queued.is_none() {
-                store
-                    .downloads()
-                    .update_unpacking_queued(download.download_id, now)
-                    .await?;
-                continue;
-            }
-            if download.download_queued.is_some()
-                && download.download_started.is_some()
-                && download.download_finished.is_none()
-            {
-                store
-                    .downloads()
-                    .update_download_started(download.download_id, None)
-                    .await?;
-            }
-            if download.unpacking_queued.is_some()
-                && download.unpacking_started.is_some()
-                && download.unpacking_finished.is_none()
-            {
-                store
-                    .downloads()
-                    .update_unpacking_started(download.download_id, None)
-                    .await?;
+        for download in &torrent.downloads {
+            if let Some(stall) = Stall::of(download) {
+                stall.repair(store, download).await?;
             }
         }
     }
     Ok(())
+}
+
+/// Why a download that nothing transfers or extracts would never advance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stall {
+    /// It failed or was extracted, but its completion was not stored.
+    Completion,
+    /// It was transferred, but its extraction was not queued.
+    UnpackQueue,
+    /// Its transfer or extraction started and never ended.
+    Interrupted,
+}
+
+impl Stall {
+    /// The stall of `download`, assuming no transfer or extraction of it is running.
+    pub(crate) fn of(download: &Download) -> Option<Self> {
+        if download.completed.is_some() {
+            None
+        } else if download.error.is_some() || download.unpacking_finished.is_some() {
+            Some(Self::Completion)
+        } else if download.download_finished.is_some() && download.unpacking_queued.is_none() {
+            Some(Self::UnpackQueue)
+        } else {
+            let transferring = download.download_queued.is_some()
+                && download.download_started.is_some()
+                && download.download_finished.is_none();
+            let extracting =
+                download.unpacking_queued.is_some() && download.unpacking_started.is_some();
+            (transferring || extracting).then_some(Self::Interrupted)
+        }
+    }
+
+    /// Finishes a transition that was stored only in part, or queues the step again.
+    pub(crate) async fn repair(self, store: &Store, download: &Download) -> Result<(), StoreError> {
+        let downloads = store.downloads();
+        let id = download.download_id;
+        let now = Some(Timestamp::now());
+        match self {
+            Self::Completion => downloads.update_completed(id, now).await,
+            Self::UnpackQueue => downloads.update_unpacking_queued(id, now).await,
+            Self::Interrupted => {
+                if download.download_finished.is_none() {
+                    downloads.update_download_started(id, None).await?;
+                }
+                if download.unpacking_started.is_some() {
+                    downloads.update_unpacking_started(id, None).await?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
