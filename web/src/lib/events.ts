@@ -1,14 +1,16 @@
 import type { DiskSpaceStatus, RateLimitStatus, Torrent } from './api/types.js';
+import { TorrentFeed } from './torrent-feed.js';
 
 /** Callbacks for the server event stream. */
 export interface EventHandlers {
-	/** Full torrent list with live download statistics. */
+	/**
+	 * Full torrent list with live download statistics. Torrents that did not change since the
+	 * previous call are the same objects.
+	 */
 	update(torrents: Torrent[]): void;
 	diskSpaceStatus(status: DiskSpaceStatus): void;
 	rateLimitStatus(status: RateLimitStatus): void;
-	/** The stream is open again after having been interrupted. */
-	reconnected(): void;
-	/** The stream opened or was interrupted. */
+	/** The stream opened or was interrupted. Changes made while it was closed are not pushed. */
 	connectionChange(connected: boolean): void;
 	/** The server refused the stream (e.g. the session expired); a retry is scheduled. */
 	rejected(): void;
@@ -27,82 +29,128 @@ export interface EventStreamOptions {
 	/** First delay before reopening a stream the server closed, doubled up to `maxRetryDelay`. */
 	retryDelay?: number;
 	maxRetryDelay?: number;
+	/** Emits `online` when the device is back on the network; the window by default. */
+	network?: Pick<EventTarget, 'addEventListener' | 'removeEventListener'>;
 }
 
 const CLOSED = 2;
 
 /**
- * Subscribes to `Api/Events`. The browser resumes interrupted streams by
- * itself; streams the server refused are reopened with exponential backoff.
- * Returns a function that closes the stream.
+ * Subscribes to `Api/Events`. With `delta=1` the server sends the full list (`update`) when
+ * the stream opens and whenever torrents are added, removed or reordered, and only the
+ * changed torrents (`patch`) otherwise; servers without it send the full list every time.
+ *
+ * The browser resumes interrupted streams by itself; streams the server refused are reopened
+ * with exponential backoff, and a patch that does not fit the list reopens the stream to get
+ * the full list again. Returns a function that closes the stream.
  */
 export function connectEvents(handlers: EventHandlers, options: EventStreamOptions = {}) {
-	const url = options.url ?? 'Api/Events';
+	const url = options.url ?? 'Api/Events?delta=1';
 	const create = options.create ?? ((target: string) => new EventSource(target));
 	const initialDelay = options.retryDelay ?? 2000;
 	const maxDelay = options.maxRetryDelay ?? 30000;
+	const network: EventStreamOptions['network'] = options.network ?? globalThis.window;
+	const feed = new TorrentFeed();
 
+	/** The stream in use; events of any other one are ignored. */
 	let source: EventSourceLike | null = null;
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	let wasOpen = false;
 	let delay = initialDelay;
-	let stopped = false;
 
-	function listen<T>(target: EventSourceLike, type: string, handle: (data: T) => void) {
-		target.addEventListener(type, (event) => {
-			let data: T;
+	function close() {
+		clearTimeout(timer);
+		source?.close();
+		source = null;
+	}
 
-			try {
-				data = JSON.parse(event.data) as T;
-			} catch {
-				return;
-			}
-
-			handle(data);
-		});
+	function reopen(wait: number) {
+		close();
+		timer = setTimeout(open, wait);
+		handlers.connectionChange(false);
 	}
 
 	function open() {
 		const current = create(url);
+		// A patch only fits the full list sent before it on the same connection.
+		let synced = false;
 		source = current;
 
-		current.addEventListener('open', () => {
+		function on(type: string, handle: (event: MessageEvent) => void) {
+			current.addEventListener(type, (event) => {
+				if (source === current) {
+					handle(event);
+				}
+			});
+		}
+
+		/** Handles the JSON data of an event; `invalid` runs instead when it is malformed. */
+		function onData<T>(type: string, handle: (data: T) => void, invalid?: () => void) {
+			on(type, (event) => {
+				let data: T;
+
+				try {
+					data = JSON.parse(event.data) as T;
+				} catch {
+					invalid?.();
+					return;
+				}
+
+				handle(data);
+			});
+		}
+
+		const resync = () => reopen(initialDelay);
+
+		on('open', () => {
 			delay = initialDelay;
+			synced = false;
 			handlers.connectionChange(true);
-
-			if (wasOpen) {
-				handlers.reconnected();
-			}
-
-			wasOpen = true;
 		});
 
-		current.addEventListener('error', () => {
-			handlers.connectionChange(false);
-
-			if (current.readyState !== CLOSED || stopped) {
+		on('error', () => {
+			if (current.readyState !== CLOSED) {
+				handlers.connectionChange(false);
 				return;
 			}
 
-			handlers.rejected();
-			timer = setTimeout(() => {
-				if (!stopped) {
-					open();
-				}
-			}, delay);
+			reopen(delay);
 			delay = Math.min(delay * 2, maxDelay);
+			handlers.rejected();
 		});
 
-		listen(current, 'update', handlers.update);
-		listen(current, 'diskSpaceStatus', handlers.diskSpaceStatus);
-		listen(current, 'rateLimitStatus', handlers.rateLimitStatus);
+		onData<Torrent[]>(
+			'update',
+			(torrents) => {
+				synced = true;
+				handlers.update(feed.replace(torrents));
+			},
+			resync
+		);
+		onData<Torrent[]>(
+			'patch',
+			(replacements) => {
+				const torrents = synced ? feed.patch(replacements) : null;
+
+				if (torrents) {
+					handlers.update(torrents);
+				} else {
+					resync();
+				}
+			},
+			resync
+		);
+		onData('diskSpaceStatus', handlers.diskSpaceStatus);
+		onData('rateLimitStatus', handlers.rateLimitStatus);
 	}
 
+	// A connection from before the device went offline may be dead without the browser noticing.
+	const online = () => reopen(0);
+
+	network?.addEventListener('online', online);
 	open();
 
 	return () => {
-		stopped = true;
-		clearTimeout(timer);
-		source?.close();
+		network?.removeEventListener('online', online);
+		close();
 	};
 }
