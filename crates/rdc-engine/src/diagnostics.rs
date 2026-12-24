@@ -34,27 +34,28 @@ impl Engine {
         if path.trim().is_empty() {
             return Err(EngineError::Message("Invalid path".to_owned()));
         }
-        let path = Path::new(path);
-        if !path.is_dir() {
-            return Err(EngineError::Message(format!(
-                "Path {} does not exist",
-                path.display()
-            )));
-        }
-        let filename = probe_path(path, "txt");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&filename)
-            .await?;
-        let result = file
-            .write_all(b"rd-client Test File, you can remove this file.")
-            .await;
-        drop(file);
-        let cleanup = fs::remove_file(&filename).await;
-        result?;
-        cleanup?;
-        Ok(())
+        // Directory lookups can block on network mounts. Keep cleanup in the
+        // same job so dropping the HTTP request cannot strand the probe.
+        let path = PathBuf::from(path);
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write as _;
+            if !path.is_dir() {
+                return Err(EngineError::Message(format!(
+                    "Path {} does not exist",
+                    path.display()
+                )));
+            }
+            let filename = probe_path(&path, "txt");
+            let mut file = std::fs::File::create_new(&filename)?;
+            let result = file.write_all(b"rd-client Test File, you can remove this file.");
+            drop(file);
+            let cleanup = std::fs::remove_file(filename);
+            result?;
+            cleanup?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| EngineError::Message(error.to_string()))?
     }
 
     /// Measures writing sixty-four mebibytes to the configured download directory, in bytes/s.
@@ -156,6 +157,7 @@ async fn run_speed_probe(
     transfer: &Arc<dyn DownloadEngine>,
     cancel: &CancellationToken,
 ) -> Result<u64, EngineError> {
+    let began = Instant::now();
     let start = transfer.start();
     tokio::pin!(start);
     // A dropped start could leave a remote job behind; cancelling lets the backend stop
@@ -163,8 +165,7 @@ async fn run_speed_probe(
     let started = tokio::select! {
         result = &mut start => result,
         () = cancel.cancelled() => {
-            transfer.cancel().await;
-            start.await
+            tokio::join!(&mut start, transfer.cancel()).0
         }
     };
     if cancel.is_cancelled() {
@@ -183,13 +184,23 @@ async fn run_speed_probe(
     let mut progress_open = true;
     loop {
         let current = *progress.borrow_and_update();
-        let speed = current.speed;
-        if current.bytes_done > SPEED_TEST_BYTES {
-            return Ok(speed);
+        if current.bytes_done >= SPEED_TEST_BYTES && current.speed > 0 {
+            return Ok(current.speed);
         }
         tokio::select! {
             () = cancel.cancelled() => return Err(EngineError::Message("The download was cancelled".to_owned())),
-            outcome = completion.wait() => return outcome.map(|()| speed).map_err(EngineError::Message),
+            outcome = completion.wait() => {
+                outcome.map_err(EngineError::Message)?;
+                // On fast links the whole file can arrive before the first
+                // speed sample. Completed transfers publish zero current speed.
+                let final_progress = *progress.borrow();
+                if final_progress.speed > 0 {
+                    return Ok(final_progress.speed);
+                }
+                let bytes = u128::from(final_progress.bytes_done);
+                let rate = bytes * 1_000_000_000 / began.elapsed().as_nanos().max(1);
+                return Ok(u64::try_from(rate).unwrap_or(u64::MAX));
+            }
             changed = progress.changed(), if progress_open => {
                 progress_open = changed.is_ok();
             }
@@ -312,11 +323,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_probe_that_completes_before_the_first_sample_reports_throughput() {
+        let transfer = TestDownload::new(false);
+        transfer.progress.send_replace(Progress {
+            bytes_done: SPEED_TEST_BYTES,
+            bytes_total: SPEED_TEST_BYTES,
+            speed: 0,
+        });
+        transfer.completion.complete(Ok(()));
+        let backend: Arc<dyn DownloadEngine> = Arc::new(transfer);
+        let speed = run_speed_probe(&backend, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(speed > 0);
+    }
+
+    #[tokio::test]
     async fn download_probe_uses_injected_factory_and_internal_mode_for_symlinks() {
         let fake = FakeDebridProvider::default();
         let transfer = Arc::new(TestDownload::new(false));
         transfer.progress.send_replace(Progress {
-            bytes_done: SPEED_TEST_BYTES + 1,
+            bytes_done: SPEED_TEST_BYTES,
             bytes_total: 90_000_000,
             speed: 1234,
         });
