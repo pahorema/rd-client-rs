@@ -10,6 +10,7 @@
 <script lang="ts">
 	import { torrents as torrentsApi } from '#lib/api/index.js';
 	import type { Torrent } from '#lib/api/types.js';
+	import { runBulk } from '#lib/bulk.js';
 	import ConfirmDialog from '#lib/components/confirm-dialog.svelte';
 	import DeleteTorrentDialog from '#lib/components/delete-torrent-dialog.svelte';
 	import ShowMore from '#lib/components/show-more.svelte';
@@ -135,14 +136,7 @@
 	}
 
 	async function retrySelected() {
-		const results = await Promise.allSettled(
-			targets.map((torrent) => torrentsApi.retry(torrent.torrentId))
-		);
-		const failure = results.find((result) => result.status === 'rejected');
-
-		if (failure) {
-			throw failure.reason;
-		}
+		await runBulk(targets, (torrent) => torrentsApi.retry(torrent.torrentId));
 	}
 </script>
 

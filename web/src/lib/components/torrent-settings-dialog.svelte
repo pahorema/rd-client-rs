@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { errorMessage, torrents as torrentsApi } from '#lib/api/index.js';
 	import type { Torrent } from '#lib/api/types.js';
+	import { runBulk } from '#lib/bulk.js';
 	import TorrentSettingsFields from '#lib/components/torrent-settings-fields.svelte';
 	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -52,16 +53,15 @@
 		const updated = torrents.map((torrent) =>
 			applySettings(torrent, draft, bulk ? 'bulk' : 'single')
 		);
-		const results = await Promise.allSettled(
-			updated.map((torrent) => torrentsApi.update(torrent.torrentId, settingsOf(torrent)))
-		);
-		const failure = results.find((result) => result.status === 'rejected');
-
-		saving = false;
-
-		if (failure) {
-			error = errorMessage(failure.reason);
+		try {
+			await runBulk(updated, (torrent) =>
+				torrentsApi.update(torrent.torrentId, settingsOf(torrent))
+			);
+		} catch (reason) {
+			error = errorMessage(reason);
 			return;
+		} finally {
+			saving = false;
 		}
 
 		open = false;
