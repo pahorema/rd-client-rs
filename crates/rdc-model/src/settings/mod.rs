@@ -178,11 +178,12 @@ impl Settings {
 /// Shown by `Debug` in place of a secret.
 const REDACTED: &str = "*****";
 
-/// A proxy address with any `user:password@` credentials replaced.
+/// A configured endpoint without user info, query or fragment credentials.
 fn redacted_proxy(proxy: &str) -> String {
+    let proxy = proxy.split(['?', '#']).next().unwrap_or_default();
     let authority = proxy.find("://").map_or(0, |scheme| scheme + 3);
     let end = proxy[authority..]
-        .find(['/', '?', '#'])
+        .find('/')
         .map_or(proxy.len(), |end| authority + end);
     match proxy[authority..end].rfind('@') {
         Some(at) => format!(
@@ -210,6 +211,11 @@ mod tests {
         settings.download_client.download_station_password = Some("ds-password-value".to_owned());
         settings.download_client.proxy_server =
             Some("http://proxy-user:proxy-pass@proxy.local:8080/path".to_owned());
+        "http://rpc-user:rpc-pass@localhost:6800/jsonrpc?key=rpc-query"
+            .clone_into(&mut settings.download_client.aria2c_url);
+        "https://nas:5001/?auth=ds-query"
+            .clone_into(&mut settings.download_client.download_station_url);
+        settings.download_client.download_station_username = Some("ds-user".to_owned());
         let debug = format!("{settings:?}");
         for secret in [
             "api-key-value",
@@ -217,6 +223,11 @@ mod tests {
             "ds-password-value",
             "proxy-user",
             "proxy-pass",
+            "rpc-user",
+            "rpc-pass",
+            "rpc-query",
+            "ds-query",
+            "ds-user",
         ] {
             assert!(!debug.contains(secret), "{secret} leaked: {debug}");
         }

@@ -6,7 +6,13 @@ use rdc_model::settings::Settings;
 use rdc_store::Store;
 
 pub(crate) async fn repair(store: &Store, settings: &Settings) -> Result<(), EngineError> {
-    tracing::debug!(?settings, "loaded engine settings");
+    tracing::debug!(
+        provider = ?settings.provider.provider,
+        backend = ?settings.download_client.client,
+        download_limit = settings.general.download_limit,
+        unpack_limit = settings.general.unpack_limit,
+        "loaded engine settings"
+    );
     let now = Some(Timestamp::now());
     for torrent in store.torrents().list_incomplete().await? {
         for download in torrent.downloads {
