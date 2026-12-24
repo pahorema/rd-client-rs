@@ -23,7 +23,7 @@ use sqlx::{
 pub use downloads::{AddResult, DownloadWithTorrent, Downloads};
 pub use error::{Result, StoreError};
 pub use settings::StoredSettings;
-pub use torrents::{NewTorrent, RetryOnError, Torrents};
+pub use torrents::{NewTorrent, QueueContext, RetryOnError, TorrentReader, Torrents};
 pub use users::{LoginOutcome, User, UserError, Users};
 
 /// How long a connection waits for a lock held by another connection.

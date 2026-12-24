@@ -24,6 +24,59 @@ fn instant(text: &str) -> Timestamp {
 }
 
 #[tokio::test]
+async fn live_reader_tracks_commits_not_uncommitted_writes_or_failed_reads() {
+    let (_dir, store) = temp_store().await;
+    let mut reader = store.torrents().reader().await.unwrap();
+    assert_eq!(reader.poll().await.unwrap(), Some(vec![]));
+    assert_eq!(reader.poll().await.unwrap(), None);
+
+    insert_torrent_row(&store.pool, FIRST, "a", "2026-01-01 10:00:00+00:00", 0).await;
+    assert_eq!(reader.poll().await.unwrap().unwrap()[0].hash, "a");
+    let mut tx = store.pool.begin().await.unwrap();
+    sqlx::query(r#"UPDATE "Torrents" SET "RdStatus" = 42"#)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(reader.poll().await.unwrap(), None);
+    tx.commit().await.unwrap();
+    for _ in 0..2 {
+        assert!(reader.poll().await.is_err());
+    }
+    execute(&store.pool, r#"UPDATE "Torrents" SET "RdStatus" = NULL"#).await;
+    assert!(reader.poll().await.unwrap().is_some());
+    insert_download_row(&store.pool, SECOND, FIRST, "https://host/1").await;
+    assert_eq!(
+        reader.poll().await.unwrap().unwrap()[0].downloads[0].download_id,
+        id(SECOND)
+    );
+    assert_eq!(reader.poll().await.unwrap(), None);
+    store.torrents().delete(id(FIRST)).await.unwrap();
+    assert_eq!(reader.poll().await.unwrap(), Some(vec![]));
+}
+
+#[tokio::test]
+async fn categories_preserve_case_and_ignore_hidden_rows() {
+    let (_dir, store) = temp_store().await;
+    for (key, category, kind) in [
+        (FIRST, "TV", 0),
+        (SECOND, "tv", 0),
+        (THIRD, "tv", 0),
+        (FOURTH, "hidden", 1),
+    ] {
+        insert_torrent_row(&store.pool, key, key, "2026-01-01 10:00:00+00:00", kind).await;
+        sqlx::query(r#"UPDATE "Torrents" SET "Category" = ? WHERE "TorrentId" = ?"#)
+            .bind(category)
+            .bind(key)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+    let mut names = store.torrents().categories().await.unwrap();
+    names.sort();
+    assert_eq!(names, ["TV", "tv"]);
+}
+
+#[tokio::test]
 async fn list_orders_by_priority_then_added_instant() {
     let (_dir, store) = temp_store().await;
     let pool = &store.pool;
@@ -50,6 +103,31 @@ async fn list_orders_by_priority_then_added_instant() {
     // 11:00+02:00 is 09:00 UTC, before 09:30 UTC; torrents without a
     // priority come last.
     assert_eq!(hashes, ["b", "c", "d", "a"]);
+}
+
+#[tokio::test]
+async fn single_hash_preserves_duplicate_rows_global_positions_and_categories() {
+    let (_dir, store) = temp_store().await;
+    let pool = &store.pool;
+    insert_torrent_row(pool, FIRST, "ABC", "2026-01-01 10:00:00+00:00", 0).await;
+    insert_torrent_row(pool, SECOND, "other", "2026-01-01 11:00:00+02:00", 0).await;
+    insert_torrent_row(pool, THIRD, "abc", "2026-01-01 10:00:00+00:00", 0).await;
+    insert_torrent_row(pool, FOURTH, "abc", "2026-01-01 08:00:00+00:00", 1).await;
+    insert_download_row(pool, THIRD, THIRD, "https://host/3").await;
+    store
+        .torrents()
+        .update_category(id(SECOND), Some("Films"))
+        .await
+        .unwrap();
+    let (selected, queue) = store.torrents().list_by_hash("Abc").await.unwrap();
+    assert_eq!(queue.positions, [2, 3]);
+    assert!(queue.categories.contains("Films"));
+    assert_eq!(selected[0].torrent_id, id(FIRST));
+    assert_eq!(selected[1].downloads[0].path, "https://host/3");
+    assert_eq!(
+        store.torrents().list_by_hash("missing").await.unwrap().0,
+        []
+    );
 }
 
 #[tokio::test]
@@ -126,6 +204,45 @@ async fn incomplete_listing_and_payloadless_get_skip_what_they_do_not_need() {
         },
         state
     );
+}
+
+#[tokio::test]
+async fn lifecycle_queries_skip_inert_rows_but_retain_retry_and_cleanup_candidates() {
+    let (_dir, store) = temp_store().await;
+    let pool = &store.pool;
+    for (key, hash) in [(FIRST, "a"), (SECOND, "b"), (THIRD, "c"), (FOURTH, "d")] {
+        insert_torrent_row(pool, key, hash, "2026-01-01 10:00:00+00:00", 0).await;
+    }
+    insert_download_row(pool, FIRST, FIRST, "https://host/1").await;
+    execute(pool, r#"
+        UPDATE "Torrents" SET "Lifetime" = 10 WHERE "Hash" IN ('a', 'b');
+        UPDATE "Torrents" SET "Completed" = "Added", "FinishedAction" = 2 WHERE "Hash" IN ('c', 'd');
+        UPDATE "Torrents" SET "RdId" = 'remote', "Priority" = 1 WHERE "Hash" = 'c';
+    "#).await;
+    let rows = store.torrents();
+    let hashes = |items: Vec<Torrent>| {
+        assert!(
+            items
+                .iter()
+                .all(|t| t.downloads.is_empty() && t.payload.is_none())
+        );
+        items.into_iter().map(|t| t.hash).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        hashes(rows.list_rows().await.unwrap()),
+        ["c", "a", "b", "d"]
+    );
+    assert_eq!(hashes(rows.list_due().await.unwrap()), ["c", "b"]);
+    execute(
+        pool,
+        r#"
+        UPDATE "Torrents" SET "Retry" = "Added" WHERE "Hash" = 'a';
+        UPDATE "Torrents" SET "Error" = 'failed' WHERE "Hash" IN ('c', 'd');
+        UPDATE "Torrents" SET "DeleteOnError" = 1 WHERE "Hash" = 'd';
+    "#,
+    )
+    .await;
+    assert_eq!(hashes(rows.list_due().await.unwrap()), ["a", "b", "d"]);
 }
 
 #[tokio::test]

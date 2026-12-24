@@ -10,6 +10,7 @@ use tokio::sync::{Notify, watch};
 #[derive(Debug)]
 pub(crate) struct TestDownload {
     pub progress: watch::Sender<Progress>,
+    pub restored: u64,
     pub completion: CompletionSender,
     pub paused: AtomicUsize,
     pub resumed: AtomicUsize,
@@ -23,6 +24,7 @@ impl TestDownload {
     pub(crate) fn new(delayed_cancel: bool) -> Self {
         Self {
             progress: watch::Sender::new(Progress::default()),
+            restored: 0,
             completion: completion_channel().0,
             paused: AtomicUsize::new(0),
             resumed: AtomicUsize::new(0),
@@ -41,6 +43,9 @@ impl DownloadEngine for TestDownload {
     }
     fn progress(&self) -> watch::Receiver<Progress> {
         self.progress.subscribe()
+    }
+    fn resumed_bytes(&self) -> u64 {
+        self.restored
     }
     fn completion(&self) -> Completion {
         self.completion.subscribe()

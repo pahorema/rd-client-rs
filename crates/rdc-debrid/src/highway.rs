@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::endpoint::Endpoint;
 use crate::error::DebridError;
-use crate::http::ProviderHttp;
+use crate::http::{ProviderHttp, read_text};
 use crate::provider::{AvailableFile, DebridProvider, DebridUser, ProviderConfig, RemoteTorrent};
 use crate::text_rate_limit::classify_add_error;
 use crate::values::{base_name, excerpt, non_blank};
@@ -299,12 +299,12 @@ impl Highway {
             }
         })?;
         let status = response.status();
-        let body = response.text().await?;
+        let body = read_text(response).await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !status.is_success() {
-            return Err(error_from(status, &body));
+            return Err(self.endpoint.redact(error_from(status, &body)));
         }
         Ok((!body.trim().is_empty()).then_some(body))
     }

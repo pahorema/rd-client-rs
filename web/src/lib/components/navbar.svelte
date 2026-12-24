@@ -71,7 +71,7 @@
 	<nav class="mx-auto flex h-14 max-w-7xl items-center gap-2 px-4">
 		<a href={resolve('')} class="mr-2 flex items-center gap-2 font-semibold">
 			<img src={logo} alt="" class="size-7" />
-			<span class="hidden sm:inline">RD Client</span>
+			<span class="sr-only sm:not-sr-only">RD Client</span>
 		</a>
 
 		<div class="hidden items-center gap-1 md:flex">

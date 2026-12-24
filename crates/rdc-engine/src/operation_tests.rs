@@ -984,3 +984,109 @@ async fn parse_errors_name_the_magnet_but_not_the_torrent_bytes() {
     test.engine.pause("missing").await.unwrap();
     test.engine.resume("missing").await.unwrap();
 }
+
+#[tokio::test]
+async fn a_retry_that_became_invalid_keeps_the_torrent() {
+    let test = TestEngine::with_settings(settings()).await.unwrap();
+    let magnet = format!("{MAGNET}&tr=https%3A%2F%2Fprivate.example%2Fannounce");
+    let added = test
+        .engine
+        .add_magnet(&magnet, TorrentTemplate::default())
+        .await
+        .unwrap();
+    test.engine
+        .update_setting("General:BannedTrackers", Some("private.example"))
+        .await
+        .unwrap();
+    assert!(test.engine.retry(added.torrent_id).await.is_err());
+    let kept = test
+        .store
+        .torrents()
+        .get(added.torrent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept, added);
+    assert!(
+        !test
+            .fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, ProviderCall::Delete { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_retry_whose_caller_goes_away_still_queues_and_sends_the_replacement() {
+    let test = TestEngine::with_settings(settings()).await.unwrap();
+    let added = test
+        .engine
+        .add_magnet(MAGNET, TorrentTemplate::default())
+        .await
+        .unwrap();
+    let _ = test.fake.take_calls();
+    test.fake.hold_adds();
+    let engine = test.engine.clone();
+    let caller = tokio::spawn(async move { engine.retry(added.torrent_id).await });
+    time::timeout(Duration::from_secs(5), async {
+        while !test
+            .fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, ProviderCall::AddMagnet(_)))
+        {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    test.fake.release_adds();
+    // Shutdown waits for the addition in flight, so its id is stored.
+    test.engine.shutdown().await;
+    let torrents = test.store.torrents().list().await.unwrap();
+    assert_eq!(torrents.len(), 1);
+    assert_ne!(torrents[0].torrent_id, added.torrent_id);
+    let remote = test.fake.torrents();
+    assert_eq!(remote.len(), 1);
+    assert_eq!(torrents[0].rd_id.as_ref(), Some(&remote[0].id));
+}
+
+#[tokio::test]
+async fn an_addition_whose_id_cannot_be_stored_is_taken_back() {
+    use sqlx::{Connection, sqlite::SqliteConnectOptions};
+    let test = TestEngine::with_settings(settings()).await.unwrap();
+    let options = SqliteConnectOptions::new().filename(test.tempdir.path().join("rd-client.db"));
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        r#"CREATE TRIGGER broken BEFORE UPDATE OF "RdId" ON "Torrents"
+           BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"#,
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    let error = test
+        .engine
+        .add_magnet(MAGNET, TorrentTemplate::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Store(_)), "{error:?}");
+    assert!(test.engine.dispatch_queued().await.is_err());
+    assert_eq!(test.fake.torrents(), Vec::new());
+    let queued = test.store.torrents().list().await.unwrap().remove(0);
+    assert_eq!(queued.error, None);
+    assert_eq!(queued.completed, None);
+    sqlx::raw_sql("DROP TRIGGER broken")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    test.engine.dispatch_queued().await.unwrap();
+    let remote = test.fake.torrents();
+    assert_eq!(remote.len(), 1);
+    let sent = test.store.torrents().list().await.unwrap().remove(0);
+    assert_eq!(sent.torrent_id, queued.torrent_id);
+    assert_eq!(sent.rd_id.as_ref(), Some(&remote[0].id));
+}

@@ -4,7 +4,7 @@ use crate::DownloadStats;
 use rdc_download::{Completion, DownloadEngine};
 use rdc_model::DownloadClient;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -37,7 +37,78 @@ pub(crate) struct Registry {
     session_bytes: AtomicU64,
 }
 
+impl ActiveUnpack {
+    fn stats(&self) -> DownloadStats {
+        DownloadStats {
+            speed: 0,
+            bytes_total: 100,
+            bytes_done: u64::from(*self.progress.borrow()).min(100),
+        }
+    }
+}
+
 impl Registry {
+    /// Counters of every active transfer and extraction by download id; a transfer hides the
+    /// extraction of the same download, as in [`stats`](Self::stats).
+    pub(crate) fn active_stats(&self) -> HashMap<Uuid, DownloadStats> {
+        let mut stats: HashMap<_, _> = self
+            .unpacks
+            .lock()
+            .expect("unpack registry lock poisoned")
+            .iter()
+            .map(|(id, active)| (*id, active.stats()))
+            .collect();
+        stats.extend(
+            self.downloads
+                .lock()
+                .expect("download registry lock poisoned")
+                .iter()
+                .map(|(id, active)| (*id, self.download_stats(active))),
+        );
+        stats
+    }
+
+    /// Ids of every download being transferred or extracted.
+    pub(crate) fn active_ids(&self) -> HashSet<Uuid> {
+        let mut ids: HashSet<_> = self
+            .downloads
+            .lock()
+            .expect("download registry lock poisoned")
+            .keys()
+            .copied()
+            .collect();
+        ids.extend(
+            self.unpacks
+                .lock()
+                .expect("unpack registry lock poisoned")
+                .keys(),
+        );
+        ids
+    }
+
+    /// Whether `active` is still the registered transfer of the download, and not cancelled
+    /// or replaced.
+    pub(crate) fn is_current(&self, id: Uuid, active: &Arc<ActiveDownload>) -> bool {
+        self.downloads
+            .lock()
+            .expect("download registry lock poisoned")
+            .get(&id)
+            .is_some_and(|current| Arc::ptr_eq(current, active))
+    }
+
+    /// Whether the download is being transferred or extracted.
+    pub(crate) fn is_active(&self, id: Uuid) -> bool {
+        self.downloads
+            .lock()
+            .expect("download registry lock poisoned")
+            .contains_key(&id)
+            || self
+                .unpacks
+                .lock()
+                .expect("unpack registry lock poisoned")
+                .contains_key(&id)
+    }
+
     pub(crate) fn stats(&self, id: Uuid) -> DownloadStats {
         if let Some(active) = self
             .downloads
@@ -51,22 +122,19 @@ impl Registry {
             .lock()
             .expect("unpack registry lock poisoned")
             .get(&id)
-            .map_or_else(DownloadStats::default, |active| DownloadStats {
-                speed: 0,
-                bytes_total: 100,
-                bytes_done: u64::from(*active.progress.borrow()).min(100),
-            })
+            .map_or_else(DownloadStats::default, |active| active.stats())
     }
 
     fn download_stats(&self, active: &ActiveDownload) -> DownloadStats {
         let progress = *active.engine.progress().borrow();
-        let previous = active
-            .last_bytes
-            .fetch_max(progress.bytes_done, Ordering::Relaxed);
-        self.session_bytes.fetch_add(
-            progress.bytes_done.saturating_sub(previous),
-            Ordering::Relaxed,
-        );
+        let received = progress
+            .bytes_done
+            .saturating_sub(active.engine.resumed_bytes());
+        let previous = active.last_bytes.fetch_max(received, Ordering::Relaxed);
+        if received > previous {
+            self.session_bytes
+                .fetch_add(received - previous, Ordering::Relaxed);
+        }
         DownloadStats {
             speed: progress.speed,
             bytes_total: progress.bytes_total,
@@ -152,7 +220,7 @@ impl Registry {
 
     /// Stops every transfer and extraction for shutdown. Transfers are detached: aria2 and
     /// Download Station jobs keep running so the next start adopts them through their stored
-    /// remote id, while internal and symlink transfers are cancelled.
+    /// remote id. Internal HTTP transfers keep resumable data; symlink searches stop.
     pub(crate) async fn shutdown(&self) {
         let downloads: Vec<_> = self
             .downloads
@@ -279,6 +347,28 @@ mod tests {
         });
         assert_eq!(registry.speed_sum(), 18);
         assert_eq!(registry.session_bytes(), 50);
+        let (_progress, percent) = watch::channel(40_u8);
+        let unpack = Arc::new(ActiveUnpack {
+            torrent_id: Uuid::new_v4(),
+            cancel: CancellationToken::new(),
+            completion: rdc_download::completion_channel().1,
+            progress: percent,
+        });
+        let unpack_id = Uuid::new_v4();
+        registry
+            .unpacks
+            .lock()
+            .expect("unpacks")
+            .extend([(first_id, unpack.clone()), (unpack_id, unpack)]);
+        let stats = registry.active_stats();
+        assert_eq!(stats.len(), 3);
+        for id in [first_id, second_id, unpack_id] {
+            assert_eq!(stats[&id], registry.stats(id));
+        }
+        assert_eq!(stats[&first_id].bytes_done, 20, "the transfer wins");
+        assert_eq!(stats[&unpack_id].bytes_done, 40);
+        assert_eq!(registry.session_bytes(), 50, "sampling adds nothing twice");
+        registry.unpacks.lock().expect("unpacks").clear();
         assert_eq!(registry.stats(first_id).bytes_done, 20);
         assert_eq!(registry.session_bytes(), 50);
         first.progress.send_replace(Progress {

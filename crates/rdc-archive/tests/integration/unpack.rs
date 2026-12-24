@@ -226,6 +226,43 @@ async fn entries_beside_the_torrent_root_folder_stay_inside_the_torrent_folder()
 }
 
 #[tokio::test]
+async fn a_rooted_archive_cannot_overwrite_another_torrents_files() {
+    for entry in ["Show/../Other/movie.mkv", "Show\\..\\Other\\movie.mkv"] {
+        let downloads = Downloads::new();
+        let other = downloads.destination.join("Other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("movie.mkv"), b"keep").unwrap();
+        let archive = downloads.torrent.join("show.zip");
+        write_zip(&archive, &[("Show/readme", b"first"), (entry, b"wrong")]);
+        assert!(matches!(
+            run(downloads.request(&archive)).await,
+            Err(Error::UnsafeEntry { .. })
+        ));
+        assert_eq!(fs::read(other.join("movie.mkv")).unwrap(), b"keep");
+        assert!(!downloads.torrent.join("readme").exists());
+        assert!(archive.exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_hash_folder_is_not_flattened_and_the_archive_is_kept() {
+    let downloads = Downloads::new();
+    let other = downloads.destination.join("Other");
+    fs::create_dir_all(other.join("inner")).unwrap();
+    fs::write(other.join("inner/movie.mkv"), b"keep").unwrap();
+    std::os::unix::fs::symlink(&other, downloads.torrent.join(HASH)).unwrap();
+    let archive = downloads.torrent.join("show.zip");
+    write_zip(&archive, &[("readme", b"first")]);
+    assert!(matches!(
+        run(downloads.flattening_request(&archive)).await,
+        Err(Error::UnsafeName { .. })
+    ));
+    assert_eq!(fs::read(other.join("inner/movie.mkv")).unwrap(), b"keep");
+    assert!(archive.exists());
+}
+
+#[tokio::test]
 async fn a_backslash_root_folder_is_recognised() {
     let downloads = Downloads::new();
     let archive = downloads.torrent.join("show.zip");

@@ -16,7 +16,10 @@ if [ -n "${UMASK:-}" ]; then
     umask "$UMASK"
 fi
 
-if [ "$(id -u)" != "0" ]; then
+# Docker starts health probes in a separate process without the variables
+# exported above by PID 1. Load FILE__PORT and FILE__BASE_PATH there too,
+# but never repeat user creation or walk the database folder for a probe.
+if [ "${1:-}" = healthcheck ] || [ "$(id -u)" != "0" ]; then
     exec /app/rd-client "$@"
 fi
 
