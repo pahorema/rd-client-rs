@@ -24,6 +24,37 @@ fn instant(text: &str) -> Timestamp {
 }
 
 #[tokio::test]
+async fn live_reader_tracks_commits_not_uncommitted_writes_or_failed_reads() {
+    let (_dir, store) = temp_store().await;
+    let mut reader = store.torrents().reader().await.unwrap();
+    assert_eq!(reader.poll().await.unwrap(), Some(vec![]));
+    assert_eq!(reader.poll().await.unwrap(), None);
+
+    insert_torrent_row(&store.pool, FIRST, "a", "2026-01-01 10:00:00+00:00", 0).await;
+    assert_eq!(reader.poll().await.unwrap().unwrap()[0].hash, "a");
+    let mut tx = store.pool.begin().await.unwrap();
+    sqlx::query(r#"UPDATE "Torrents" SET "RdStatus" = 42"#)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(reader.poll().await.unwrap(), None);
+    tx.commit().await.unwrap();
+    for _ in 0..2 {
+        assert!(reader.poll().await.is_err());
+    }
+    execute(&store.pool, r#"UPDATE "Torrents" SET "RdStatus" = NULL"#).await;
+    assert!(reader.poll().await.unwrap().is_some());
+    insert_download_row(&store.pool, SECOND, FIRST, "https://host/1").await;
+    assert_eq!(
+        reader.poll().await.unwrap().unwrap()[0].downloads[0].download_id,
+        id(SECOND)
+    );
+    assert_eq!(reader.poll().await.unwrap(), None);
+    store.torrents().delete(id(FIRST)).await.unwrap();
+    assert_eq!(reader.poll().await.unwrap(), Some(vec![]));
+}
+
+#[tokio::test]
 async fn list_orders_by_priority_then_added_instant() {
     let (_dir, store) = temp_store().await;
     let pool = &store.pool;

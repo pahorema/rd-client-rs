@@ -9,7 +9,9 @@ mod tests;
 use std::collections::HashMap;
 
 use rdc_model::{Download, Torrent};
-use sqlx::{SqliteConnection, SqlitePool, sqlite::SqliteRow};
+use sqlx::{
+    Connection, Sqlite, SqliteConnection, SqlitePool, pool::PoolConnection, sqlite::SqliteRow,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -42,6 +44,40 @@ const ALL_ROWS: &str = concat!(
     r#" FROM "Torrents" WHERE "Type" = 0 ORDER BY rowid"#
 );
 
+const ALL_DOWNLOADS: &str = concat!(
+    "SELECT ",
+    download_columns!(),
+    r#" FROM "Downloads" WHERE "TorrentId" IN
+        (SELECT "TorrentId" FROM "Torrents" WHERE "Type" = 0) ORDER BY rowid"#
+);
+
+/// Change-aware reader for one shared live feed. Holds one pooled connection
+/// but no transaction between polls, so it never pins the WAL while idle.
+#[derive(Debug)]
+pub struct TorrentReader {
+    connection: PoolConnection<Sqlite>,
+    version: Option<i64>,
+}
+
+impl TorrentReader {
+    /// Returns the full list initially and after a database commit. A commit
+    /// unrelated to torrents may also cause a refresh.
+    pub async fn poll(&mut self) -> Result<Option<Vec<Torrent>>> {
+        // data_version is local to this connection and only changes on writes
+        // by *other* connections. Sample before reading: a racing commit can
+        // cause an extra refresh but cannot be lost, even on a failed read.
+        let version = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *self.connection)
+            .await?;
+        if self.version == Some(version) {
+            return Ok(None);
+        }
+        let rows = list_matching(&mut self.connection, ALL_ROWS, ALL_DOWNLOADS).await?;
+        self.version = Some(version);
+        Ok(Some(rows))
+    }
+}
+
 fn decode_rows(rows: Vec<SqliteRow>) -> Result<Vec<Torrent>> {
     let mut torrents = Vec::with_capacity(rows.len());
     for row in rows {
@@ -73,16 +109,15 @@ impl<'store> Torrents<'store> {
     ///
     /// Fails on database errors and undecodable rows.
     pub async fn list(&self) -> Result<Vec<Torrent>> {
-        self.list_matching(
-            ALL_ROWS,
-            concat!(
-                "SELECT ",
-                download_columns!(),
-                r#" FROM "Downloads" WHERE "TorrentId" IN
-                    (SELECT "TorrentId" FROM "Torrents" WHERE "Type" = 0) ORDER BY rowid"#
-            ),
-        )
-        .await
+        list_matching(&mut *self.pool.acquire().await?, ALL_ROWS, ALL_DOWNLOADS).await
+    }
+
+    /// Starts a live reader. Drop it when the last subscriber disconnects.
+    pub async fn reader(&self) -> Result<TorrentReader> {
+        Ok(TorrentReader {
+            connection: self.pool.acquire().await?,
+            version: None,
+        })
     }
 
     /// All visible rows in queue order, without downloads or payloads.
@@ -118,7 +153,8 @@ impl<'store> Torrents<'store> {
     ///
     /// Fails on database errors and undecodable rows.
     pub async fn list_incomplete(&self) -> Result<Vec<Torrent>> {
-        self.list_matching(
+        list_matching(
+            &mut *self.pool.acquire().await?,
             concat!(
                 "SELECT ",
                 torrent_columns!(),
@@ -133,24 +169,6 @@ impl<'store> Torrents<'store> {
             ),
         )
         .await
-    }
-
-    /// Runs a torrent and a download query selecting the same torrents and
-    /// returns the torrents with their downloads in priority order.
-    async fn list_matching(
-        &self,
-        torrents_sql: &'static str,
-        downloads_sql: &'static str,
-    ) -> Result<Vec<Torrent>> {
-        // Both queries must see the same commit, even if a writer completes or
-        // deletes a torrent between them. Never hold a write lock for this read.
-        let mut tx = self.pool.begin().await?;
-        let mut torrents = decode_rows(sqlx::query(torrents_sql).fetch_all(&mut *tx).await?)?;
-        if !torrents.is_empty() {
-            attach_downloads(&mut tx, &mut torrents, downloads_sql).await?;
-        }
-        tx.commit().await?;
-        Ok(torrents)
     }
 
     /// The torrent with this id, with its downloads and payload.
@@ -242,6 +260,22 @@ impl<'store> Torrents<'store> {
         .await?;
         rows.iter().map(downloads::from_row).collect()
     }
+}
+
+// Both queries must see the same commit, even if a writer completes or
+// deletes a torrent between them. Never hold a write lock for this read.
+async fn list_matching(
+    connection: &mut SqliteConnection,
+    torrents_sql: &'static str,
+    downloads_sql: &'static str,
+) -> Result<Vec<Torrent>> {
+    let mut tx = connection.begin().await?;
+    let mut torrents = decode_rows(sqlx::query(torrents_sql).fetch_all(&mut *tx).await?)?;
+    if !torrents.is_empty() {
+        attach_downloads(&mut tx, &mut torrents, downloads_sql).await?;
+    }
+    tx.commit().await?;
+    Ok(torrents)
 }
 
 async fn attach_downloads(
