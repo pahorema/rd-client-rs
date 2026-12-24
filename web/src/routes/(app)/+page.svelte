@@ -344,9 +344,20 @@
 					<p class="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
 						{#if torrent.category}<span>{torrent.category}</span>{/if}
 						<span>{formatSize(torrent.rdSize)}</span>
-						<span>{formatNumber(torrent.filesCount)} files</span>
-						<span>{formatNumber(torrent.downloadsCount)} downloads</span>
-						{#if torrent.rdSeeders != null}<span>{torrent.rdSeeders} seeders</span>{/if}
+						<span
+							>{formatNumber(torrent.filesCount)}
+							{torrent.filesCount === 1 ? 'file' : 'files'}</span
+						>
+						<span
+							>{formatNumber(torrent.downloadsCount)}
+							{torrent.downloadsCount === 1 ? 'download' : 'downloads'}</span
+						>
+						{#if torrent.rdSeeders != null}
+							<span
+								>{formatNumber(torrent.rdSeeders)}
+								{torrent.rdSeeders === 1 ? 'seeder' : 'seeders'}</span
+							>
+						{/if}
 					</p>
 				</div>
 			</li>
