@@ -377,11 +377,10 @@ async fn escaping_zip_entries_fail_without_writing_outside_the_destination() {
         .collect_completed_unpacks()
         .await
         .expect("collect");
-    assert!(
-        current(&test, torrent.torrent_id).await.downloads[0]
-            .error
-            .is_some()
-    );
+    let stored = current(&test, torrent.torrent_id).await;
+    let message = stored.downloads[0].error.as_deref().unwrap();
+    assert!(message.contains("archive.zip"));
+    assert!(!message.contains(torrent.downloads[0].link.as_deref().unwrap()));
     assert!(
         !Path::new(&test.engine.settings().download_client.download_path)
             .join("escaped.txt")

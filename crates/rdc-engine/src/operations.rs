@@ -83,16 +83,15 @@ impl Engine {
         magnet: &str,
         template: TorrentTemplate,
     ) -> Result<Torrent, EngineError> {
-        self.add_magnet_with_retry_count(magnet, template, None)
-            .await
+        let addition = self.prepare_magnet(magnet, template).await?;
+        self.add_queued(&addition).await
     }
 
-    async fn add_magnet_with_retry_count(
+    async fn prepare_magnet(
         &self,
         magnet: &str,
         template: TorrentTemplate,
-        retry_count: Option<i32>,
-    ) -> Result<Torrent, EngineError> {
+    ) -> Result<Addition, EngineError> {
         let parsed = MagnetLink::parse(magnet)
             .map_err(|error| EngineError::Message(format!("{error}, trying to parse {magnet}")))?;
         let settings = self.settings();
@@ -108,17 +107,17 @@ impl Engine {
         }
         let trackers = self.enrichment_trackers().await;
         let enriched = rdc_torrent::enrich_magnet(magnet, &trackers);
-        let mut template = template.into_torrent();
-        template.rd_name = parsed.display_name.clone();
-        template.rd_status = Some(TorrentStatus::Queued);
-        self.add_queued(
-            &parsed.info_hash_hex(),
-            &enriched,
-            false,
-            &template,
-            retry_count,
-        )
-        .await
+        let hash = parsed.info_hash_hex();
+        Ok(Addition {
+            hash,
+            payload: enriched.into_owned(),
+            is_file: false,
+            template: Torrent {
+                rd_name: parsed.display_name,
+                rd_status: Some(TorrentStatus::Queued),
+                ..template.into_torrent()
+            },
+        })
     }
 
     /// Validates and enqueues torrent metadata, storing and copying the enriched payload.
@@ -133,15 +132,15 @@ impl Engine {
         bytes: &[u8],
         template: TorrentTemplate,
     ) -> Result<Torrent, EngineError> {
-        self.add_file_with_retry_count(bytes, template, None).await
+        let addition = self.prepare_file(bytes, template).await?;
+        self.add_queued(&addition).await
     }
 
-    async fn add_file_with_retry_count(
+    async fn prepare_file(
         &self,
         bytes: &[u8],
         template: TorrentTemplate,
-        retry_count: Option<i32>,
-    ) -> Result<Torrent, EngineError> {
+    ) -> Result<Addition, EngineError> {
         let parsed =
             TorrentFile::parse(bytes).map_err(|error| torrent_parse_error(&error, bytes))?;
         let settings = self.settings();
@@ -157,18 +156,17 @@ impl Engine {
         }
         let trackers = self.enrichment_trackers().await;
         let enriched = rdc_torrent::enrich_torrent(bytes, &trackers).map_err(message)?;
-        let payload = BASE64.encode(&enriched);
-        let mut template = template.into_torrent();
-        template.rd_name = Some(parsed.name.clone());
-        template.rd_status = Some(TorrentStatus::Queued);
-        self.add_queued(
-            &parsed.info_hash_hex(),
-            &payload,
-            true,
-            &template,
-            retry_count,
-        )
-        .await
+        let hash = parsed.info_hash_hex();
+        Ok(Addition {
+            hash,
+            payload: BASE64.encode(&enriched),
+            is_file: true,
+            template: Torrent {
+                rd_name: Some(parsed.name),
+                rd_status: Some(TorrentStatus::Queued),
+                ..template.into_torrent()
+            },
+        })
     }
 
     async fn enrichment_trackers(&self) -> Arc<[String]> {
@@ -191,58 +189,22 @@ impl Engine {
         }
     }
 
-    async fn add_queued(
-        &self,
-        hash: &str,
-        payload: &str,
-        is_file: bool,
-        template: &Torrent,
-        retry_count: Option<i32>,
-    ) -> Result<Torrent, EngineError> {
+    async fn add_queued(&self, addition: &Addition) -> Result<Torrent, EngineError> {
         let (torrent, inserted) = {
             // Share the provider lock with sync/import so the duplicate check and insertion
             // cannot race another addition or a provider-side import.
             let _guard = self.inner.provider_lock.lock().await;
-            let (mut torrent, inserted) =
-                if let Some(existing) = self.inner.store.torrents().find_by_hash(hash).await? {
-                    (existing, false)
-                } else {
-                    let torrent = self
-                        .inner
-                        .store
-                        .torrents()
-                        .add(&NewTorrent {
-                            rd_id: None,
-                            hash,
-                            payload: Some(payload),
-                            is_file,
-                            download_client: template.download_client,
-                            template,
-                        })
-                        .await?;
-                    (torrent, true)
-                };
-            if let Some(count) = retry_count {
-                self.inner
-                    .store
-                    .torrents()
-                    .update_retry(torrent.torrent_id, None, count)
-                    .await?;
-                torrent.retry_count = count;
-                torrent.retry = None;
+            let torrents = self.inner.store.torrents();
+            match torrents.find_by_hash(&addition.hash).await? {
+                Some(existing) => (existing, false),
+                None => (torrents.add(&addition.row()).await?, true),
             }
-            (torrent, inserted)
         };
         self.copy_added_torrent(&torrent).await;
         if !inserted {
             return Ok(torrent);
         }
-        // A dropped caller (a disconnected HTTP client) must not abort the dispatch between
-        // the provider addition and storing its id, or the next dispatch adds it twice.
-        let engine = self.clone();
-        tokio::spawn(async move { engine.dispatch_queued().await })
-            .await
-            .map_err(message)??;
+        self.dispatch_uninterrupted().await?;
         Ok(self
             .inner
             .store
@@ -306,6 +268,14 @@ impl Engine {
         }
     }
 
+    /// Dispatches even when the caller goes away: stopping between the provider addition and
+    /// storing its id would make the next dispatch add the torrent twice.
+    async fn dispatch_uninterrupted(&self) -> Result<(), EngineError> {
+        let engine = self.clone();
+        self.uninterrupted(async move { engine.dispatch_queued().await })
+            .await
+    }
+
     /// Dispatches eligible rows in priority order while sharing the provider sync lock.
     pub(crate) async fn dispatch_queued(&self) -> Result<(), EngineError> {
         let _guard = self.inner.provider_lock.lock().await;
@@ -330,6 +300,7 @@ impl Engine {
         for torrent in torrents.iter().filter(|torrent| is_queued(torrent)) {
             if (limit > 0 && active >= limit)
                 || self.inner.coordinator.max_next_allowed_at().is_some()
+                || self.stopping()
             {
                 break;
             }
@@ -339,6 +310,8 @@ impl Engine {
                 Err(EngineError::Provider(error)) if error.retry_after().is_some() => {
                     break;
                 }
+                // The torrent stays queued until the database accepts writes again.
+                Err(error @ EngineError::Store(_)) => return Err(error),
                 Err(error) => {
                     let error = format!("Could not add to provider: {error}");
                     self.inner
@@ -388,13 +361,20 @@ impl Engine {
                 "No torrent ID received from provider".into(),
             ));
         }
-        self.inner
+        let stored = self
+            .inner
             .store
             .torrents()
             .update_rd_id(torrent_id, &id)
-            .await?;
+            .await;
         torrent.rd_id = Some(id);
         torrent.client_kind = Some(provider.kind());
+        if let Err(error) = stored {
+            // The torrent stays queued and is added again later, so take this addition back:
+            // a full disk would otherwise fill the account with copies.
+            self.delete_at_provider(&torrent).await;
+            return Err(error.into());
+        }
         // Persist identity before refreshing so a refresh failure never loses a successful add.
         self.inner.store.torrents().update_rd_data(&torrent).await?;
         self.refresh_torrent(&mut torrent, None).await
@@ -415,8 +395,12 @@ impl Engine {
         torrent_id: Uuid,
         options: DeleteOptions,
     ) -> Result<(), EngineError> {
-        let _guard = self.inner.provider_lock.lock().await;
-        self.delete_locked(torrent_id, options).await
+        let engine = self.clone();
+        self.uninterrupted(async move {
+            let _guard = engine.inner.provider_lock.lock().await;
+            engine.delete_locked(torrent_id, options).await
+        })
+        .await
     }
 
     pub(crate) async fn delete_locked(
@@ -451,109 +435,118 @@ impl Engine {
             self.inner.store.torrents().delete(torrent_id).await?;
         }
         if options.provider && torrent.rd_id.is_some() {
-            let deferred = match self.provider().delete(&torrent).await {
-                Ok(()) => false,
-                Err(error) => {
-                    self.record_provider_error(&error);
-                    tracing::warn!(%torrent_id, %error, "Unable to delete torrent at provider");
-                    error.retry_after().is_some()
-                }
-            };
+            let deferred = self.delete_at_provider(&torrent).await;
             if !options.data && !deferred {
                 self.inner.store.torrents().clear_rd_id(torrent_id).await?;
             }
         }
         if options.local_files {
-            let settings = self.settings();
-            if let Some(path) = torrent_directory(&torrent) {
-                remove_local(Path::new(&settings.download_client.download_path), &path).await?;
-            }
+            self.delete_local_files(&torrent).await?;
         }
         Ok(())
     }
 
+    /// Removes the torrent from its provider, logging failures; returns whether a rate limit
+    /// deferred the removal.
+    async fn delete_at_provider(&self, torrent: &Torrent) -> bool {
+        let Err(error) = self.provider().delete(torrent).await else {
+            return false;
+        };
+        self.record_provider_error(&error);
+        tracing::warn!(torrent_id = %torrent.torrent_id, %error, "Unable to delete torrent at provider");
+        error.retry_after().is_some()
+    }
+
+    async fn delete_local_files(&self, torrent: &Torrent) -> io::Result<()> {
+        let Some(path) = torrent_directory(torrent) else {
+            return Ok(());
+        };
+        let settings = self.settings();
+        remove_local(Path::new(&settings.download_client.download_path), &path).await
+    }
+
     /// Requests a manual whole-torrent retry with a fresh retry allowance.
     ///
-    /// A torrent without a usable stored magnet or torrent file is left untouched.
+    /// The replacement is prepared first and takes the torrent's place in one step, so a
+    /// failed retry keeps the torrent. One without a usable stored magnet or torrent file is
+    /// left untouched.
     ///
     /// # Errors
-    /// Returns persistence, missing-payload, invalid-payload or local cleanup errors.
+    /// Returns persistence, missing-payload, invalid-payload, banned-tracker or local cleanup
+    /// errors.
     pub async fn retry(&self, torrent_id: Uuid) -> Result<(), EngineError> {
         let Some(torrent) = self.inner.store.torrents().get(torrent_id).await? else {
             return Ok(());
         };
         RetryPayload::of(&torrent)?;
-        self.inner
-            .store
-            .torrents()
-            .update_retry(torrent_id, Some(Timestamp::now()), 0)
-            .await?;
-        self.retry_torrent(torrent_id, 0).await
+        let engine = self.clone();
+        self.uninterrupted(async move {
+            let torrents = engine.inner.store.torrents();
+            torrents
+                .update_retry(torrent_id, Some(Timestamp::now()), 0)
+                .await?;
+            let result = engine.retry_torrent(torrent_id, 0).await;
+            if result.is_err() {
+                // The caller sees the error; a tick must not repeat the attempt on its own.
+                torrents
+                    .update_retry(torrent_id, None, torrent.retry_count)
+                    .await?;
+            }
+            result
+        })
+        .await
     }
 
-    /// Deletes and re-adds a torrent whose retry is requested.
+    /// Replaces a torrent whose retry is requested by a newly queued one.
     ///
-    /// The stored payload is validated first, so a torrent that cannot be re-added keeps its
-    /// rows, provider torrent and local files.
+    /// Everything that can fail happens while the old rows still exist: validating the stored
+    /// payload, then removing local files. Rows are exchanged in one transaction, so neither
+    /// an error nor a crash loses the torrent; until then the retry stays requested.
     pub(crate) async fn retry_torrent(
         &self,
         torrent_id: Uuid,
         retry_count: i32,
     ) -> Result<(), EngineError> {
         let _reset = self.inner.reset_lock.lock().await;
-        let Some(torrent) = self.inner.store.torrents().get(torrent_id).await? else {
+        let torrents = self.inner.store.torrents();
+        let Some(torrent) = torrents.get(torrent_id).await? else {
             return Ok(());
         };
         if torrent.retry.is_none() {
             return Ok(());
         }
-        let payload = RetryPayload::of(&torrent)?;
-        self.inner
-            .store
-            .torrents()
-            .update_complete(
-                torrent_id,
-                Some("Retrying torrent"),
-                Some(Timestamp::now()),
-                RetryOnError::Skip,
-            )
-            .await?;
-        self.inner
-            .store
-            .torrents()
-            .update_retry(torrent_id, None, 0)
-            .await?;
-        for download in &torrent.downloads {
-            self.inner
-                .store
-                .downloads()
-                .update_error(download.download_id, None)
-                .await?;
-            self.inner
-                .store
-                .downloads()
-                .update_completed(download.download_id, Some(Timestamp::now()))
-                .await?;
-        }
-        self.delete(
-            torrent_id,
-            DeleteOptions {
-                data: true,
-                provider: true,
-                local_files: true,
-            },
-        )
-        .await?;
         let template = TorrentTemplate::from(&torrent);
-        match payload {
-            RetryPayload::File(bytes) => {
-                self.add_file_with_retry_count(&bytes, template, Some(retry_count))
-                    .await?;
+        let addition = match RetryPayload::of(&torrent)? {
+            RetryPayload::File(bytes) => self.prepare_file(&bytes, template).await?,
+            RetryPayload::Magnet(magnet) => self.prepare_magnet(magnet, template).await?,
+        };
+        let replacement = {
+            let _guard = self.inner.provider_lock.lock().await;
+            // The torrent may be gone, or have a provider id by now.
+            let Some(torrent) = torrents.get_row(torrent_id).await? else {
+                return Ok(());
+            };
+            self.inner.registry.cancel_torrent(torrent_id).await;
+            self.delete_local_files(&torrent).await?;
+            if torrent.rd_id.is_some() {
+                self.delete_at_provider(&torrent).await;
             }
-            RetryPayload::Magnet(magnet) => {
-                self.add_magnet_with_retry_count(magnet, template, Some(retry_count))
-                    .await?;
+            // Another torrent with this hash, such as an import, already stands for it.
+            if torrents
+                .find_by_hash(&addition.hash)
+                .await?
+                .is_some_and(|other| other.torrent_id != torrent_id)
+            {
+                torrents.delete(torrent_id).await?;
+                return Ok(());
             }
+            torrents
+                .replace(torrent_id, &addition.row(), retry_count)
+                .await?
+        };
+        if let Some(replacement) = replacement {
+            self.copy_added_torrent(&replacement).await;
+            self.dispatch_queued().await?;
         }
         Ok(())
     }
@@ -566,6 +559,12 @@ impl Engine {
     /// # Errors
     /// Returns persistence or local cleanup errors. Missing downloads are ignored.
     pub async fn retry_download(&self, download_id: Uuid) -> Result<(), EngineError> {
+        let engine = self.clone();
+        self.uninterrupted(async move { engine.reset_download(download_id).await })
+            .await
+    }
+
+    async fn reset_download(&self, download_id: Uuid) -> Result<(), EngineError> {
         let _reset = self.inner.reset_lock.lock().await;
         let _provider = self.inner.provider_lock.lock().await;
         let Some(record) = self.inner.store.downloads().get(download_id).await? else {
@@ -781,6 +780,28 @@ impl Engine {
     }
 }
 
+/// A validated torrent about to be queued.
+struct Addition {
+    hash: String,
+    payload: String,
+    is_file: bool,
+    /// Options, name and status of the new row.
+    template: Torrent,
+}
+
+impl Addition {
+    fn row(&self) -> NewTorrent<'_> {
+        NewTorrent {
+            rd_id: None,
+            hash: &self.hash,
+            payload: Some(&self.payload),
+            is_file: self.is_file,
+            download_client: self.template.download_client,
+            template: &self.template,
+        }
+    }
+}
+
 /// The stored source of a torrent, checked before a retry deletes anything.
 enum RetryPayload<'torrent> {
     Magnet(&'torrent str),
@@ -821,7 +842,7 @@ fn torrent_parse_error(error: &impl std::fmt::Display, bytes: &[u8]) -> EngineEr
     ))
 }
 
-fn is_queued(torrent: &Torrent) -> bool {
+pub(crate) fn is_queued(torrent: &Torrent) -> bool {
     torrent.completed.is_none()
         && torrent.error.is_none()
         && torrent.rd_id.is_none()
