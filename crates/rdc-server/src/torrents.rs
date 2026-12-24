@@ -2,7 +2,11 @@
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Multipart, Path, State, rejection::JsonRejection},
+    body::Bytes,
+    extract::{
+        DefaultBodyLimit, Multipart, Path, State, multipart::MultipartError,
+        rejection::JsonRejection,
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -155,7 +159,7 @@ struct FileForm {
 /// Parts of a torrent file upload.
 #[derive(Debug, Default)]
 struct Upload {
-    file: Option<Vec<u8>>,
+    file: Option<Bytes>,
     torrent: Option<NewTorrent>,
 }
 
@@ -264,16 +268,17 @@ async fn upload_magnet(
 }
 
 async fn read_upload(mut form: Multipart) -> Result<Upload, ApiError> {
+    let invalid = |error: MultipartError| ApiError::new(error.status(), "Invalid torrent upload");
     let mut upload = Upload::default();
-    while let Some(field) = form.next_field().await.map_err(app::internal)? {
+    while let Some(field) = form.next_field().await.map_err(invalid)? {
         match field.name() {
             Some("file") => {
-                upload.file = Some(field.bytes().await.map_err(app::internal)?.to_vec());
+                upload.file = Some(field.bytes().await.map_err(invalid)?);
             }
             Some("formData") => {
-                let text = field.text().await.map_err(app::internal)?;
-                upload.torrent = serde_json::from_str::<FileForm>(&text)
-                    .map_err(app::internal)?
+                let bytes = field.bytes().await.map_err(invalid)?;
+                upload.torrent = serde_json::from_slice::<FileForm>(&bytes)
+                    .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid Torrent"))?
                     .torrent;
             }
             _ => {}
@@ -282,7 +287,7 @@ async fn read_upload(mut form: Multipart) -> Result<Upload, ApiError> {
     Ok(upload)
 }
 
-fn torrent_file(upload: Option<Vec<u8>>) -> Result<Vec<u8>, ApiError> {
+fn torrent_file(upload: Option<Bytes>) -> Result<Bytes, ApiError> {
     upload
         .filter(|bytes| !bytes.is_empty())
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Invalid torrent file"))
@@ -382,18 +387,13 @@ async fn verify_regex(
             .await
             .map_err(app::internal)?,
     };
-    let non_blank = |pattern: &Option<String>| {
-        pattern
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned)
-    };
-    if let Some(pattern) = non_blank(&request.include_regex) {
-        if let Err(error) = select_files(&mut result.selected_files, &pattern, Selection::Include) {
+    let non_blank = |text: &&str| !text.trim().is_empty();
+    if let Some(pattern) = request.include_regex.as_deref().filter(non_blank) {
+        if let Err(error) = select_files(&mut result.selected_files, pattern, Selection::Include) {
             result.include_error = error;
         }
-    } else if let Some(pattern) = non_blank(&request.exclude_regex)
-        && let Err(error) = select_files(&mut result.selected_files, &pattern, Selection::Exclude)
+    } else if let Some(pattern) = request.exclude_regex.as_deref().filter(non_blank)
+        && let Err(error) = select_files(&mut result.selected_files, pattern, Selection::Exclude)
     {
         result.exclude_error = error;
     }

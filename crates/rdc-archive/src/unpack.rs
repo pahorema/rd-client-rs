@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::extract::{VolumeRole, extract, inspect};
-use crate::path::{join_name, remove_with_retry};
+use crate::path::{entry_destination, join_name, remove_with_retry};
 use crate::volume::locate;
 use crate::{Error, volume_paths};
 
@@ -117,6 +117,9 @@ where
         return Ok(());
     }
 
+    let torrent_dir = join_name(destination, torrent_name)?;
+    // A textual prefix alone is insufficient: an entry can climb out of
+    // that folder after normalization. Check before extracting any entries.
     let rooted = !inspection.entries.is_empty()
         && inspection.entries.iter().all(|entry| {
             entry
@@ -124,11 +127,17 @@ where
                 .strip_prefix(torrent_name.as_str())
                 .is_some_and(|rest| rest.starts_with(['/', '\\']))
         });
-    let extract_path = if rooted {
-        destination.clone()
-    } else {
-        join_name(destination, torrent_name)?
-    };
+    if rooted {
+        for entry in &inspection.entries {
+            let path = entry_destination(destination, &entry.name)?;
+            if !path.starts_with(&torrent_dir) || path == torrent_dir {
+                return Err(Error::UnsafeEntry {
+                    entry: entry.name.clone(),
+                });
+            }
+        }
+    }
+    let extract_path = if rooted { destination } else { &torrent_dir };
 
     let mut progress = Monotonic::new(on_progress);
     let wraps_set = inspection
@@ -138,7 +147,7 @@ where
     if wraps_set {
         let temp = extract_path.join(Uuid::new_v4().to_string());
         fs::create_dir_all(&temp).map_err(Error::io("create directory", &temp))?;
-        let wrapped = match unpack_wrapped(archive, &temp, &extract_path, &mut progress, cancel) {
+        let wrapped = match unpack_wrapped(archive, &temp, &torrent_dir, &mut progress, cancel) {
             Ok(wrapped) => wrapped,
             Err(error) => {
                 if let Err(cleanup) = fs::remove_dir_all(&temp) {
@@ -147,22 +156,21 @@ where
                 return Err(error);
             }
         };
-        delete_archive(archive, inspection.volume)?;
         if !wrapped.is_empty() {
             remove_with_retry(&temp, |path| fs::remove_dir_all(path), "remove directory")?;
         }
     } else {
         extract(
             archive,
-            &extract_path,
+            extract_path,
             |percent| progress.report(percent),
             cancel,
         )?;
-        delete_archive(archive, inspection.volume)?;
     }
     if let Some(hash) = flatten_hash_dir {
-        flatten(&extract_path, hash, !rooted)?;
+        flatten(extract_path, hash, !rooted)?;
     }
+    delete_archive(archive, inspection.volume)?;
     progress.report(100);
     Ok(())
 }

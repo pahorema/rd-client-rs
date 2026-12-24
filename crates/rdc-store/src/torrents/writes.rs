@@ -57,9 +57,36 @@ impl Torrents<'_> {
     ///
     /// Fails on database errors.
     pub async fn add(&self, new: &NewTorrent<'_>) -> Result<Torrent> {
+        let torrent = Self::prepare(new, 0);
+        let mut transaction = self.pool.begin().await?;
+        insert(&mut transaction, &torrent).await?;
+        transaction.commit().await?;
+        Ok(torrent)
+    }
+
+    /// Requeue a retry with a fresh identity. A failed insert leaves the old
+    /// torrent, payload and downloads intact. A concurrent delete wins.
+    pub async fn replace(
+        &self,
+        torrent_id: Uuid,
+        new: &NewTorrent<'_>,
+        retry_count: i32,
+    ) -> Result<Option<Torrent>> {
+        let torrent = Self::prepare(new, retry_count);
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !remove(&mut transaction, torrent_id).await? {
+            return Ok(None);
+        }
+        insert(&mut transaction, &torrent).await?;
+        transaction.commit().await?;
+        Ok(Some(torrent))
+    }
+
+    fn prepare(new: &NewTorrent<'_>, retry_count: i32) -> Torrent {
         let template = new.template;
-        let torrent = Torrent {
+        Torrent {
             torrent_id: Uuid::new_v4(),
+            retry_count,
             added: codec::now(),
             rd_id: new.rd_id.map(str::to_owned),
             hash: new.hash.to_lowercase(),
@@ -86,18 +113,7 @@ impl Torrents<'_> {
             rd_status: template.rd_status,
             rd_name: template.rd_name.clone(),
             ..Torrent::default()
-        };
-        let mut transaction = self.pool.begin().await?;
-        insert(&mut transaction, &torrent).await?;
-        if let Some(payload) = &torrent.payload {
-            sqlx::query(r#"INSERT INTO "TorrentPayloads" ("TorrentId", "Content") VALUES (?, ?)"#)
-                .bind(uuid_text(torrent.torrent_id))
-                .bind(payload)
-                .execute(&mut *transaction)
-                .await?;
         }
-        transaction.commit().await?;
-        Ok(torrent)
     }
 
     /// Stores the provider mirror of `torrent`: its provider kind and every
@@ -315,27 +331,8 @@ impl Torrents<'_> {
     ///
     /// Fails on database errors.
     pub async fn delete(&self, torrent_id: Uuid) -> Result<()> {
-        let id = uuid_text(torrent_id);
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let exists: Option<i64> =
-            sqlx::query_scalar(r#"SELECT 1 FROM "Torrents" WHERE "TorrentId" = ? AND "Type" = 0"#)
-                .bind(&id)
-                .fetch_optional(&mut *transaction)
-                .await?;
-        if exists.is_none() {
-            debug!(%torrent_id, "skipped deleting a torrent that does not exist");
-            return Ok(());
-        }
-        for sql in [
-            r#"DELETE FROM "Downloads" WHERE "TorrentId" = ?"#,
-            r#"DELETE FROM "TorrentPayloads" WHERE "TorrentId" = ?"#,
-            r#"DELETE FROM "Torrents" WHERE "TorrentId" = ?"#,
-        ] {
-            sqlx::query(sql)
-                .bind(&id)
-                .execute(&mut *transaction)
-                .await?;
-        }
+        remove(&mut transaction, torrent_id).await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -355,6 +352,27 @@ impl Torrents<'_> {
             .await?;
         Ok(())
     }
+}
+
+async fn remove(connection: &mut SqliteConnection, torrent_id: Uuid) -> Result<bool> {
+    let id = uuid_text(torrent_id);
+    let exists: Option<i64> =
+        sqlx::query_scalar(r#"SELECT 1 FROM "Torrents" WHERE "TorrentId" = ? AND "Type" = 0"#)
+            .bind(&id)
+            .fetch_optional(&mut *connection)
+            .await?;
+    if exists.is_none() {
+        debug!(%torrent_id, "skipped deleting a torrent that does not exist");
+        return Ok(false);
+    }
+    for sql in [
+        r#"DELETE FROM "Downloads" WHERE "TorrentId" = ?"#,
+        r#"DELETE FROM "TorrentPayloads" WHERE "TorrentId" = ?"#,
+        r#"DELETE FROM "Torrents" WHERE "TorrentId" = ?"#,
+    ] {
+        sqlx::query(sql).bind(&id).execute(&mut *connection).await?;
+    }
+    Ok(true)
 }
 
 /// Inserts every column of a new torrent row.
@@ -403,7 +421,14 @@ async fn insert(connection: &mut SqliteConnection, torrent: &Torrent) -> Result<
     .bind(torrent.rd_speed)
     .bind(torrent.rd_seeders)
     .bind(&torrent.rd_files)
-    .execute(connection)
+    .execute(&mut *connection)
     .await?;
+    if let Some(payload) = &torrent.payload {
+        sqlx::query(r#"INSERT INTO "TorrentPayloads" ("TorrentId", "Content") VALUES (?, ?)"#)
+            .bind(uuid_text(torrent.torrent_id))
+            .bind(payload)
+            .execute(connection)
+            .await?;
+    }
     Ok(())
 }

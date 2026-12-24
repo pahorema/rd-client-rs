@@ -8,11 +8,23 @@ use std::{
 };
 
 use rdc_model::{Torrent, paths};
-use tokio::{fs, io::AsyncReadExt, process::Command, task::JoinHandle};
+use tokio::{
+    fs,
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    task::JoinHandle,
+};
 use tracing::instrument::WithSubscriber;
 
 /// Completion programs may run for ten minutes before they are killed.
 const COMPLETION_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// Longest part of each output stream that is kept for the log.
+const MAX_OUTPUT: usize = 64 * 1024;
+
+/// How long output is still read after the program exited: processes it left in the
+/// background keep its streams open.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 
 /// Plain settings for a program launched after a torrent completes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -41,9 +53,9 @@ pub enum CompletionError {
 ///
 /// Returns `None` for a missing or whitespace-only executable. Otherwise the returned handle
 /// may be awaited for shutdown coordination; dropping it does not cancel the task. The task
-/// captures the supplied torrent values and download count, logs failures, captures both
-/// output streams, and kills the process after ten minutes. It inherits the current tracing
-/// subscriber. Aborting the task also kills its child process.
+/// captures the supplied torrent values and download count, logs failures and the first
+/// 64 KiB of each output stream, and kills the process after ten minutes. It inherits the
+/// current tracing subscriber. Aborting the task also kills its child process.
 ///
 /// The executable is never passed to a shell, and shell expressions in arguments remain
 /// literal. An explicitly configured shell executable is still allowed.
@@ -173,7 +185,13 @@ async fn single_file_or_directory(directory: &Path) -> io::Result<PathBuf> {
     let mut file = None;
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
-        if fs::metadata(&path).await?.is_file() {
+        let is_file = match fs::metadata(&path).await {
+            Ok(metadata) => metadata.is_file(),
+            // A link whose target is gone, such as an unmounted remote, is no file.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if is_file {
             if file.is_some() {
                 return Ok(directory.to_path_buf());
             }
@@ -229,11 +247,25 @@ async fn execute(
     let mut errors = Vec::new();
     // Read both pipes while waiting, so neither stream can fill its pipe and deadlock.
     let result = tokio::time::timeout(timeout, async {
-        tokio::try_join!(
-            child.wait(),
-            stdout.read_to_end(&mut output),
-            stderr.read_to_end(&mut errors),
-        )
+        let mut streams = std::pin::pin!(async {
+            tokio::try_join!(
+                read_start(&mut stdout, &mut output),
+                read_start(&mut stderr, &mut errors),
+            )
+        });
+        tokio::select! {
+            read = &mut streams => {
+                read?;
+                child.wait().await?;
+            }
+            status = child.wait() => {
+                status?;
+                if let Ok(read) = tokio::time::timeout(OUTPUT_GRACE, streams).await {
+                    read?;
+                }
+            }
+        }
+        Ok::<_, io::Error>(())
     })
     .await;
     let timed_out = if let Ok(result) = result {
@@ -260,6 +292,19 @@ async fn execute(
     Ok(())
 }
 
+/// Reads `stream` to its end, keeping only its first [`MAX_OUTPUT`] bytes.
+async fn read_start(stream: &mut (impl AsyncRead + Unpin), output: &mut Vec<u8>) -> io::Result<()> {
+    let mut buffer = [0; 4096];
+    loop {
+        let count = stream.read(&mut buffer).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        let kept = count.min(MAX_OUTPUT - output.len());
+        output.extend_from_slice(&buffer[..kept]);
+    }
+}
+
 fn trimmed_lines(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut result = String::with_capacity(text.len());
@@ -274,7 +319,6 @@ fn trimmed_lines(bytes: &[u8]) -> String {
 mod tests {
     use std::{
         io::Write,
-        os::unix::fs::PermissionsExt,
         sync::{Arc, Mutex},
     };
 
@@ -360,18 +404,14 @@ mod tests {
         fs::write(&program, format!("#!/bin/sh\n{body}\n"))
             .await
             .expect("write completion script");
-        fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
-            .await
-            .expect("make completion script executable");
+        // Another parallel test can still hold the writable descriptor
+        // between fork and exec. Read the script instead of exec'ing that inode.
         let settings = CompletionSettings {
-            program: Some(
-                program
-                    .to_str()
-                    .expect("temporary script path is UTF-8")
-                    .to_owned(),
+            program: Some("/bin/sh".to_owned()),
+            arguments: Some(
+                shell_words::quote(program.to_str().expect("UTF-8 script path")).into_owned(),
             ),
             download_path: directory.path().join("downloads"),
-            ..CompletionSettings::default()
         };
         (directory, settings)
     }
@@ -459,6 +499,54 @@ mod tests {
         assert_eq!(text.matches("exited with errors").count(), 1, "{text}");
         assert!(text.contains("first\nsecond\nthird\n"), "{text}");
         assert!(!text.contains("exited with output"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn endless_output_is_drained_but_only_its_start_is_kept() {
+        let (_directory, settings) =
+            script("echo first\nhead -c 4000000 /dev/zero | tr '\\0' 'x'\necho last").await;
+        let (task, logs) = start_logged(&settings, &torrent(), COMPLETION_TIMEOUT);
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("the program is never blocked by a full pipe")
+            .expect("completion task finishes without panic");
+        let text = logs.text();
+        assert!(text.contains("first\nxxx"), "{}", text.len());
+        assert!(!text.contains("last"));
+        assert!(text.len() < 2 * MAX_OUTPUT, "{}", text.len());
+    }
+
+    #[tokio::test]
+    async fn a_background_process_holding_the_output_does_not_prolong_the_job() {
+        let (_directory, settings) = script("echo started\nsleep 20 &").await;
+        let (task, logs) = start_logged(&settings, &torrent(), COMPLETION_TIMEOUT);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the job ends with the program")
+            .expect("completion task finishes without panic");
+        assert!(logs.text().contains("started"), "{}", logs.text());
+        assert!(!logs.text().contains("killed after timeout"));
+    }
+
+    #[tokio::test]
+    async fn file_discovery_skips_links_whose_target_is_gone() {
+        let directory = tempfile::tempdir().expect("create temporary download directory");
+        let torrent = torrent();
+        let path = directory.path().join("Movies/TestTorrent");
+        fs::create_dir_all(&path)
+            .await
+            .expect("create torrent directory");
+        std::os::unix::fs::symlink(directory.path().join("gone"), path.join("broken"))
+            .expect("create broken link");
+        fs::write(path.join("one.txt"), b"one")
+            .await
+            .expect("write torrent file");
+        assert_eq!(
+            render_completion_arguments("%F", directory.path(), &torrent, 1)
+                .await
+                .expect("render file token"),
+            [path.join("one.txt").display().to_string()]
+        );
     }
 
     #[tokio::test]
@@ -616,10 +704,11 @@ mod tests {
         let (directory, mut settings) =
             script("printf '%s' \"$$\" > \"$1\"\nexec /bin/sleep 30").await;
         let pid_path = directory.path().join("child.pid");
-        settings.arguments = Some(
-            shell_words::quote(pid_path.to_str().expect("temporary PID path is UTF-8"))
-                .into_owned(),
-        );
+        let arguments = settings.arguments.as_mut().expect("script path");
+        arguments.push(' ');
+        arguments.push_str(&shell_words::quote(
+            pid_path.to_str().expect("UTF-8 PID path"),
+        ));
         let (task, logs) = start_logged(&settings, &torrent(), Duration::from_millis(500));
         assert!(
             !task.is_finished(),

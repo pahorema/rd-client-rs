@@ -250,15 +250,56 @@ fn strip_torrent_name_prefix<'a>(sub_path: &'a str, directory: &str) -> &'a str 
 /// name matches nothing.
 pub fn expected_file_size(torrent: &Torrent, download: &Download) -> Option<i64> {
     let file_name = file_name(download).filter(|name| !name.trim().is_empty())?;
-    let files = torrent.files();
-    let mut matching = files
-        .iter()
-        .filter(|file| !file.path.trim().is_empty() && file.path.ends_with(&file_name));
+    size_by_suffix(&torrent.files(), &file_name)
+}
+
+fn size_by_suffix(files: &[RemoteFile], name: &str) -> Option<i64> {
+    let mut matching = files.iter().filter(|file| file.path.ends_with(name));
     let file = matching.next()?;
-    if matching.next().is_some() {
-        return None;
+    (file.bytes > 0 && matching.next().is_none()).then_some(file.bytes)
+}
+
+/// Sizes for a batch of downloads. Sorting references by reversed path puts
+/// all matches for a suffix next to one another, without copying any strings
+/// or changing the provider's file order.
+#[derive(Debug)]
+pub struct FileSizes<'a> {
+    files: &'a [RemoteFile],
+    sorted: Vec<&'a RemoteFile>,
+}
+
+impl<'a> FileSizes<'a> {
+    pub fn new(files: &'a [RemoteFile], downloads: usize) -> Self {
+        // For small batches a linear search costs less than building the index.
+        let mut sorted = Vec::new();
+        if files.len() >= 32 && downloads >= 16 {
+            sorted.extend(files);
+            sorted.sort_unstable_by(|a, b| a.path.bytes().rev().cmp(b.path.bytes().rev()));
+        }
+        Self { files, sorted }
     }
-    (file.bytes > 0).then_some(file.bytes)
+
+    /// Same suffix and ambiguity rules as [`expected_file_size`].
+    pub fn get(&self, download: &Download) -> Option<i64> {
+        if self.files.is_empty() {
+            return None;
+        }
+        let name = file_name(download).filter(|name| !name.trim().is_empty())?;
+        if self.sorted.is_empty() {
+            return size_by_suffix(self.files, &name);
+        }
+        let index = self
+            .sorted
+            .partition_point(|file| file.path.bytes().rev().lt(name.bytes().rev()));
+        let first = self.sorted.get(index)?;
+        (first.bytes > 0
+            && first.path.ends_with(&name)
+            && !self
+                .sorted
+                .get(index + 1)
+                .is_some_and(|next| next.path.ends_with(&name)))
+        .then_some(first.bytes)
+    }
 }
 
 /// Finds the refreshed provider link that belongs to `download` among the
@@ -764,6 +805,30 @@ mod tests {
         fn expected_size_ignores_blank_paths_and_non_positive_sizes() {
             let torrent = sized_torrent(&[(" ", 5), ("dir/file.txt", 0)]);
             assert_eq!(expected_file_size(&torrent, &file_download()), None);
+        }
+
+        #[test]
+        fn batch_sizes_keep_suffix_ambiguity_even_across_different_basenames() {
+            let mut files: Vec<_> = (0..100)
+                .map(|i| RemoteFile {
+                    path: format!("/a/{i:03}.txt"),
+                    bytes: i + 1,
+                    ..RemoteFile::default()
+                })
+                .collect();
+            files.push(RemoteFile {
+                path: "/b/also-042.txt".into(),
+                bytes: 42,
+                ..RemoteFile::default()
+            });
+            let sizes = FileSizes::new(&files, 100);
+            let size = |name| sizes.get(&download(Some("https://cdn/file"), Some(name)));
+            assert_eq!(size("042.txt"), None);
+            assert_eq!(size("also-042.txt"), Some(42));
+            assert_eq!(size("099.txt"), Some(100));
+            assert_eq!(size("000.txt"), Some(1));
+            assert_eq!(size("missing.txt"), None);
+            assert_eq!(size("txt"), None);
         }
 
         #[test]

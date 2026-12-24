@@ -21,7 +21,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::endpoint::Endpoint;
 use crate::error::DebridError;
-use crate::http::{DEFAULT_RATE_LIMIT_COOLDOWN, ProviderHttp};
+use crate::http::{DEFAULT_RATE_LIMIT_COOLDOWN, ProviderHttp, read_text};
 use crate::provider::{AvailableFile, DebridProvider, DebridUser, ProviderConfig, RemoteTorrent};
 use crate::values::{excerpt, non_blank, percent};
 
@@ -278,8 +278,8 @@ impl Premiumize {
     async fn call<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, DebridError> {
         let response = self.http.send(request).await?;
         let status = response.status();
-        let body = response.text().await?;
-        parse_response(status, &body)
+        let body = read_text(response).await?;
+        parse_response(status, &body).map_err(|error| self.endpoint.redact(error))
     }
 }
 

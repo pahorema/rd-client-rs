@@ -5,6 +5,7 @@ use crate::{
     RateLimitStatus,
     disk_space::{DiskSpaceConfig, DiskSpaceStatus},
     registry::Registry,
+    tick::TickState,
     tracker_list::TrackerList,
     update_check::UpdateChecker,
     watch_folder::WatchFolderConfig,
@@ -14,7 +15,7 @@ use rdc_download::InternalConfig;
 use rdc_model::settings::{ApplySettingError, Settings};
 use rdc_store::Store;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{
         Arc, RwLock,
@@ -26,8 +27,12 @@ use tokio::{
     sync::{Mutex, Notify, broadcast, watch},
     task::JoinHandle,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
+
+/// How long shutdown waits for work that must not stop halfway. Together with the drain of
+/// open HTTP requests it stays below the ten seconds container runtimes grant by default.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 /// Torrent operations and background monitoring, sharing one runtime across cheap clones.
 #[derive(Clone)]
@@ -49,7 +54,12 @@ pub(crate) struct Inner {
     pub provider: RwLock<Arc<dyn DebridProvider>>,
     pub provider_lock: Mutex<()>,
     pub reset_lock: Mutex<()>,
-    pub tick_lock: Mutex<()>,
+    /// Serializes lifecycle ticks and guards what they remember between runs.
+    pub tick_lock: Arc<Mutex<TickState>>,
+    /// Work started through [`Engine::uninterrupted`].
+    critical: TaskTracker,
+    /// Drops the critical work that outlasts [`SHUTDOWN_GRACE`].
+    abandon: CancellationToken,
     pub completion_jobs: std::sync::Mutex<Vec<JoinHandle<()>>>,
     pub coordinator: Arc<RateLimitCoordinator>,
     pub cancel: CancellationToken,
@@ -63,6 +73,8 @@ pub(crate) struct Inner {
     pub rate_observed: std::sync::Mutex<Option<jiff::Timestamp>>,
     /// Wakes the cooldown-expiry job when a provider cooldown starts or grows.
     pub rate_changed: Notify,
+    /// Wakes the provider poller when the settings or the UI connection changed.
+    pub poll_changed: Notify,
     pub updater: UpdateChecker,
     options: EngineOptions,
     settings_lock: Mutex<()>,
@@ -93,7 +105,9 @@ impl Engine {
                 settings: RwLock::new(settings.clone()),
                 provider: RwLock::new(provider),
                 provider_lock: Mutex::new(()),
-                tick_lock: Mutex::new(()),
+                tick_lock: Arc::default(),
+                critical: TaskTracker::new(),
+                abandon: CancellationToken::new(),
                 completion_jobs: std::sync::Mutex::new(Vec::new()),
                 reset_lock: Mutex::new(()),
                 coordinator,
@@ -107,6 +121,7 @@ impl Engine {
                 updater: UpdateChecker::new().map_err(|e| EngineError::Message(e.to_string()))?,
                 rate_observed: std::sync::Mutex::new(None),
                 rate_changed: Notify::new(),
+                poll_changed: Notify::new(),
                 synology_sessions: rdc_synology::SessionProvider::new(),
                 options,
                 settings_lock: Mutex::new(()),
@@ -125,17 +140,33 @@ impl Engine {
     /// Stops background jobs, then waits for active transfers and extractions to stop. aria2
     /// and Download Station jobs are left running for the next start to adopt.
     ///
+    /// Provider and download client changes already in flight get a few seconds to finish, so
+    /// that their result is stored; whatever takes longer is dropped.
+    ///
     /// All clones observe shutdown; repeated or simultaneous calls are safe. The store
     /// remains open because the host application may still need its user/settings APIs.
     pub async fn shutdown(&self) {
         self.inner.cancel.cancel();
-        let mut jobs = self.inner.jobs.lock().await;
-        for job in jobs.drain(..) {
-            if let Err(error) = job.await {
-                tracing::error!(%error, "engine background job stopped unexpectedly");
+        self.inner.critical.close();
+        let mut stopped = std::pin::pin!(async {
+            let mut jobs = self.inner.jobs.lock().await;
+            for job in jobs.drain(..) {
+                if let Err(error) = job.await {
+                    tracing::error!(%error, "engine background job stopped unexpectedly");
+                }
             }
-        }
-        let _tick = self.inner.tick_lock.lock().await;
+            let tick = self.inner.tick_lock.lock().await;
+            self.inner.critical.wait().await;
+            tick
+        });
+        let finished = tokio::time::timeout(SHUTDOWN_GRACE, stopped.as_mut()).await;
+        let _tick = if let Ok(tick) = finished {
+            tick
+        } else {
+            tracing::warn!("dropping unfinished provider or download client requests");
+            self.inner.abandon.cancel();
+            stopped.await
+        };
         self.inner.registry.shutdown().await;
         let completion_jobs: Vec<_> = self
             .inner
@@ -148,6 +179,33 @@ impl Engine {
             job.abort();
             let _ = job.await;
         }
+    }
+
+    /// Runs `work` to its end even when the caller goes away, such as a disconnected HTTP
+    /// client: a remote change is always followed by storing its result. Shutdown waits a
+    /// bounded time for it.
+    pub(crate) async fn uninterrupted<T, F>(&self, work: F) -> Result<T, EngineError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, EngineError>> + Send + 'static,
+    {
+        let abandon = self.inner.abandon.clone();
+        let task = self.inner.critical.spawn(async move {
+            tokio::select! {
+                biased;
+                () = abandon.cancelled() => {
+                    Err(EngineError::Message("The engine was shut down".to_owned()))
+                }
+                result = work => result,
+            }
+        });
+        task.await
+            .unwrap_or_else(|error| Err(EngineError::Message(error.to_string())))
+    }
+
+    /// Whether shutdown was requested, so no further step may start.
+    pub(crate) fn stopping(&self) -> bool {
+        self.inner.cancel.is_cancelled()
     }
 
     /// Returns a coherent immutable settings snapshot without database I/O.
@@ -169,6 +227,16 @@ impl Engine {
     /// Returns [`EngineError::InvalidSetting`] for an undecodable value, and persistence or
     /// provider construction errors.
     pub async fn update_settings(
+        &self,
+        values: Vec<(String, Option<String>)>,
+    ) -> Result<(), EngineError> {
+        let engine = self.clone();
+        // Stored settings are always published, even when the caller goes away in between.
+        self.uninterrupted(async move { engine.store_settings(values).await })
+            .await
+    }
+
+    async fn store_settings(
         &self,
         values: Vec<(String, Option<String>)>,
     ) -> Result<(), EngineError> {
@@ -205,6 +273,7 @@ impl Engine {
             .send_replace(internal_config(&next));
         self.inner.disk_config.send_replace(disk_config(&next));
         self.inner.watch_config.send_replace(watch_config(&next));
+        self.inner.poll_changed.notify_one();
         drop(provider_guard);
         self.notify_settings(next);
         Ok(())
@@ -226,7 +295,9 @@ impl Engine {
 
     /// Adjusts provider polling cadence according to whether any authenticated UI is connected.
     pub fn set_ui_connected(&self, connected: bool) {
-        self.inner.ui_connected.store(connected, Ordering::Relaxed);
+        if self.inner.ui_connected.swap(connected, Ordering::Relaxed) != connected {
+            self.inner.poll_changed.notify_one();
+        }
     }
 
     /// Last relevant disk-space transition; absent before the first pause-related event.
@@ -254,6 +325,12 @@ impl Engine {
     /// Returns live bytes and speed, extraction percentage, or zeroes for inactive rows.
     pub fn download_stats(&self, download_id: Uuid) -> DownloadStats {
         self.inner.registry.stats(download_id)
+    }
+
+    /// Returns what [`download_stats`](Self::download_stats) reports for every download being
+    /// transferred or extracted, in one pass; downloads missing from the map are inactive.
+    pub fn active_stats(&self) -> HashMap<Uuid, DownloadStats> {
+        self.inner.registry.active_stats()
     }
 
     /// Sum of the current speeds of active host transfers in bytes per second.

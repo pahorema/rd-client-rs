@@ -87,6 +87,58 @@ async fn add_creates_the_payload_row_and_get_returns_it() {
 }
 
 #[tokio::test]
+async fn retry_replaces_the_whole_graph_or_keeps_the_previous_one() {
+    let test = TestStore::new().await;
+    let torrents = test.store.torrents();
+    let template = template();
+    let new = NewTorrent {
+        rd_id: None,
+        hash: "ABC",
+        payload: Some("original"),
+        is_file: false,
+        download_client: DownloadClient::Internal,
+        template: &template,
+    };
+    let id = torrents.add(&new).await.unwrap().torrent_id;
+    insert_download(&test, id, "https://host/1", Some("timeout")).await;
+    let before = torrents.get(id).await.unwrap().unwrap();
+    let pool = test.raw().await;
+    sqlx::query(
+        r#"CREATE TRIGGER fail_payload BEFORE INSERT ON "TorrentPayloads"
+        BEGIN SELECT RAISE(ABORT, 'payload write failed'); END"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replacement = NewTorrent {
+        payload: Some("retry"),
+        ..new
+    };
+    assert!(torrents.replace(id, &replacement, 2).await.is_err());
+    assert_eq!(torrents.get(id).await.unwrap(), Some(before));
+    sqlx::query("DROP TRIGGER fail_payload")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let next = torrents
+        .replace(id, &replacement, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(id, next.torrent_id);
+    assert_eq!(next.retry_count, 2);
+    assert_eq!(next.payload.as_deref(), Some("retry"));
+    assert_eq!(next.hash, "abc");
+    assert_eq!(next.retry, None);
+    assert_eq!(next.downloads, []);
+    assert_eq!(torrents.get(id).await.unwrap(), None);
+    assert_eq!(torrents.replace(id, &replacement, 3).await.unwrap(), None);
+    assert_eq!(torrents.list().await.unwrap().len(), 1);
+    assert_eq!(torrents.get(next.torrent_id).await.unwrap(), Some(next));
+}
+
+#[tokio::test]
 async fn add_copies_the_template_and_lowercases_the_hash() {
     let test = TestStore::new().await;
     let template = template();

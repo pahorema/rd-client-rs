@@ -47,29 +47,31 @@ impl Engine {
                 Err(error) => return Err(error.into()),
             }
         }
-        let backend = self
-            .configured_download(torrent, download, output.clone(), relative)
-            .await?;
         let expected = if torrent.download_client == DownloadClient::Internal {
             paths::expected_file_size(torrent, download).and_then(|size| u64::try_from(size).ok())
         } else {
             None
         };
+        let backend = self
+            .configured_download(torrent, download, output.clone(), relative, expected)
+            .await?;
+        // The built-in HTTP engine validates before rename. An injected
+        // engine can only be checked after it reports completion.
+        let expected = expected.filter(|_| self.download_factory().is_some());
         let fallback = if torrent.downloads.len() == 1 {
             u64::try_from(torrent.rd_size.unwrap_or_default()).unwrap_or_default()
         } else {
             0
         };
-        // A stale file from an earlier attempt is replaced, but a file owned by an adopted
-        // remote transfer is kept.
-        let remove_target = match torrent.download_client {
-            DownloadClient::Internal => true,
-            DownloadClient::Aria2c | DownloadClient::DownloadStation => download
-                .remote_id
-                .as_deref()
-                .is_none_or(|id| id.trim().is_empty()),
-            DownloadClient::Symlink => false,
-        };
+        // Only a new remote job needs an empty destination. Local backends
+        // publish by rename: a failed replacement must not destroy the old file.
+        let remove_target = matches!(
+            torrent.download_client,
+            DownloadClient::Aria2c | DownloadClient::DownloadStation
+        ) && download
+            .remote_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty());
         Ok(Arc::new(Transfer::new(
             backend,
             output,
@@ -85,6 +87,7 @@ impl Engine {
         download: &Download,
         output: PathBuf,
         relative: String,
+        expected: Option<u64>,
     ) -> Result<Arc<dyn DownloadEngine>, EngineError> {
         let settings = self.settings();
         if let Some(factory) = self.download_factory() {
@@ -111,10 +114,11 @@ impl Engine {
             .map(paths::remove_invalid_file_name_chars)
             .filter(|category| !category.trim().is_empty() && category != ".");
         let backend: Arc<dyn DownloadEngine> = match torrent.download_client {
-            DownloadClient::Internal => Arc::new(HttpDownload::new(
+            DownloadClient::Internal => Arc::new(HttpDownload::with_expected_size(
                 url,
                 output,
                 self.internal_download_config(),
+                expected,
             )),
             DownloadClient::Aria2c => Arc::new(Aria2Download::new(
                 Aria2Request {
@@ -389,6 +393,9 @@ impl DownloadEngine for Transfer {
     fn progress(&self) -> watch::Receiver<Progress> {
         self.shared.publish();
         self.shared.progress.subscribe()
+    }
+    fn resumed_bytes(&self) -> u64 {
+        self.shared.backend.resumed_bytes()
     }
     fn completion(&self) -> Completion {
         self.shared.completion.subscribe()

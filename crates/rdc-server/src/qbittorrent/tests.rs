@@ -3,8 +3,9 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request},
 };
-use rdc_engine::testing::{ProviderCall, TestEngine};
+use rdc_engine::testing::{ProviderCall, ProviderOperation, TestEngine};
 use rdc_model::{TorrentStatus, settings::Settings};
+use serde_json::Value;
 use std::{
     io,
     sync::{
@@ -389,7 +390,7 @@ async fn additions_filters_models_mutations_and_deletion_work_for_both_prefixes(
         )
         .await;
         assert_eq!(files[0]["index"], 0);
-        assert_eq!(files[0]["name"], "/good.mkv");
+        assert_eq!(files[0]["name"], "Movie1/good.mkv");
         assert_eq!(files[0]["priority"], 1);
         assert_eq!(files[1]["priority"], 0);
         assert_eq!(
@@ -647,7 +648,7 @@ async fn uploaded_files_use_priority_and_default_category() {
         multipart,
     )
     .await;
-    assert_eq!(text(response).await, "");
+    assert_eq!(text(response).await, "Ok.");
     let torrent = fixture.test.engine.torrents().await.unwrap().pop().unwrap();
     assert_eq!(torrent.priority, Some(5));
     assert_eq!(torrent.category.as_deref(), Some("media"));
@@ -765,6 +766,10 @@ async fn info_filters_by_hash_and_category_keep_list_positions() {
     };
     let all = get("").await;
     assert_eq!(all.as_array().unwrap().len(), 2);
+    assert_eq!(
+        identities(get("?hashes=all").await),
+        identities(all.clone())
+    );
     let tv = all
         .as_array()
         .unwrap()
@@ -773,7 +778,12 @@ async fn info_filters_by_hash_and_category_keep_list_positions() {
         .unwrap()
         .clone();
     let expected = identities(json!([tv]));
+    assert_eq!(
+        identities(get("?hashes=2222222222222222222222222222222222222222").await),
+        expected
+    );
     assert_eq!(identities(get("?category=tv").await), expected);
+    assert_eq!(identities(get("?category=tv&hashes=ALL").await), expected);
     let hash = tv["hash"].as_str().unwrap().to_ascii_uppercase();
     let by_hash = json_response(
         call(
@@ -874,7 +884,7 @@ async fn auxiliary_endpoints_and_binding_errors_keep_expected_statuses() {
                 .await
             )
             .await,
-            models::save_path(&fixture.test.engine.settings())
+            Root::new(&fixture.test.engine.settings()).path()
         );
         let unknown = json_response(
             call(
@@ -907,6 +917,12 @@ async fn auxiliary_endpoints_and_binding_errors_keep_expected_statuses() {
                 StatusCode::BAD_REQUEST,
             ),
             ("torrents/add", "urls=", StatusCode::BAD_REQUEST),
+            ("torrents/add", "category=tv", StatusCode::BAD_REQUEST),
+            (
+                "torrents/delete",
+                "hashes=all&deleteFiles=maybe",
+                StatusCode::BAD_REQUEST,
+            ),
         ];
         for (suffix, form, status) in invalid {
             assert_eq!(
@@ -1097,4 +1113,182 @@ async fn state_changes_need_a_same_origin_post() {
             .unwrap();
         assert_eq!(stored.category.as_deref(), Some(category));
     }
+}
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish()
+}
+
+/// Posts a form to an endpoint and returns the status and text of the response.
+async fn post_form(
+    app: &Router,
+    cookie: &str,
+    endpoint: &str,
+    pairs: &[(&str, &str)],
+) -> (StatusCode, String) {
+    let response = call(
+        app,
+        Method::POST,
+        &format!("/api/v2/{endpoint}"),
+        Some(cookie),
+        Some("application/x-www-form-urlencoded"),
+        form(pairs),
+    )
+    .await;
+    (response.status(), text(response).await)
+}
+
+#[tokio::test]
+async fn an_invalid_link_adds_nothing_and_blank_lines_are_ignored() {
+    let fixture = Fixture::new(Settings::default()).await;
+    let app = fixture.app("");
+    let cookie = fixture.login(&app, "", "/api/v2").await;
+    let urls = format!("{MAGNET1}\nftp://example.com/x?passkey=hidden");
+    let (status, body) = post_form(&app, &cookie, "torrents/add", &[("urls", &urls)]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!body.contains("hidden"), "{body}");
+    assert_eq!(fixture.test.engine.torrents().await.unwrap().len(), 0);
+
+    let urls = format!("\n{MAGNET1}\r\n\r\n  {MAGNET2}\n");
+    let ok = (StatusCode::OK, "Ok.".to_owned());
+    assert_eq!(
+        post_form(&app, &cookie, "torrents/add", &[("urls", &urls)]).await,
+        ok
+    );
+    assert_eq!(fixture.test.engine.torrents().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn refused_torrents_answer_fails_without_dropping_the_others() {
+    let fixture = Fixture::new(Settings::default()).await;
+    fixture
+        .test
+        .engine
+        .update_setting("General:BannedTrackers", Some("banned.example"))
+        .await
+        .unwrap();
+    let app = fixture.app("");
+    let cookie = fixture.login(&app, "", "/api/v2").await;
+    let fails = (StatusCode::OK, "Fails.".to_owned());
+    let banned = format!("{MAGNET2}&tr=http%3A%2F%2Fbanned.example%2Fhidden%2Fannounce");
+    for refused in ["magnet:?xt=urn:btih:short", banned.as_str()] {
+        assert_eq!(
+            post_form(&app, &cookie, "torrents/add", &[("urls", refused)]).await,
+            fails,
+            "{refused}"
+        );
+    }
+    assert_eq!(fixture.test.engine.torrents().await.unwrap().len(), 0);
+    let urls = format!("{banned}\n{MAGNET1}");
+    assert_eq!(
+        post_form(&app, &cookie, "torrents/add", &[("urls", &urls)]).await,
+        fails
+    );
+    let torrents = fixture.test.engine.torrents().await.unwrap();
+    assert_eq!(torrents.len(), 1);
+    assert_eq!(torrents[0].rd_name.as_deref(), Some("Movie1"));
+}
+
+#[tokio::test]
+async fn indexer_links_may_redirect_to_a_magnet() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let server = MockServer::start().await;
+    for (from, to) in [
+        ("/download", "/magnet"),
+        ("/magnet", MAGNET1),
+        ("/other", "ftp://example.com/x"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(from))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", to))
+            .mount(&server)
+            .await;
+    }
+    let fixture = Fixture::new(Settings::default()).await;
+    let app = fixture.app("");
+    let cookie = fixture.login(&app, "", "/api/v2").await;
+    let url = format!("{}/other", server.uri());
+    let (status, _) = post_form(&app, &cookie, "torrents/add", &[("urls", &url)]).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let url = format!("{}/download?passkey=private", server.uri());
+    assert_eq!(
+        post_form(&app, &cookie, "torrents/add", &[("urls", &url)]).await,
+        (StatusCode::OK, "Ok.".to_owned())
+    );
+    let requests = server.received_requests().await.unwrap();
+    let redirect = requests.iter().find(|r| r.url.path() == "/magnet").unwrap();
+    assert!(!redirect.headers.contains_key("referer"));
+    let torrent = fixture.test.engine.torrents().await.unwrap().pop().unwrap();
+    assert_eq!(torrent.rd_name.as_deref(), Some("Movie1"));
+    assert!(!torrent.is_file);
+}
+
+#[tokio::test]
+async fn a_provider_cooldown_keeps_torrents_visible_and_removable() {
+    let fixture = Fixture::new(Settings::default()).await;
+    let app = fixture.app("");
+    let cookie = fixture.login(&app, "", "/api/v2").await;
+    let limit = || {
+        fixture
+            .test
+            .fake
+            .queue_rate_limit(ProviderOperation::Refresh, Duration::from_secs(60));
+    };
+    // Refused both while the torrent is sent and when its state is read back.
+    limit();
+    limit();
+    assert_eq!(
+        post_form(&app, &cookie, "torrents/add", &[("urls", MAGNET1)]).await,
+        (StatusCode::OK, "Ok.".to_owned())
+    );
+    let hash = "1111111111111111111111111111111111111111";
+    for endpoint in ["properties", "files", "trackers"] {
+        limit();
+        let path = format!("/api/v2/torrents/{endpoint}?hash={hash}");
+        let response = call(&app, Method::GET, &path, Some(&cookie), None, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{endpoint}");
+    }
+    limit();
+    let (status, _) = post_form(
+        &app,
+        &cookie,
+        "torrents/delete",
+        &[("hashes", hash), ("deleteFiles", "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fixture.test.engine.torrents().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn actions_on_all_torrents_reach_every_one() {
+    let fixture = Fixture::new(Settings::default()).await;
+    let app = fixture.app("");
+    let cookie = fixture.login(&app, "", "/api/v2").await;
+    let urls = format!("{MAGNET1}\n{MAGNET2}");
+    post_form(&app, &cookie, "torrents/add", &[("urls", &urls)]).await;
+    for (endpoint, value) in [("setCategory", "tv"), ("topPrio", "")] {
+        let (status, _) = post_form(
+            &app,
+            &cookie,
+            &format!("torrents/{endpoint}"),
+            &[("hashes", "all"), ("category", value)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{endpoint}");
+    }
+    let torrents = fixture.test.engine.torrents().await.unwrap();
+    assert_eq!(torrents.len(), 2);
+    for torrent in &torrents {
+        assert_eq!(torrent.category.as_deref(), Some("tv"));
+        assert_eq!(torrent.priority, Some(1));
+    }
+    post_form(&app, &cookie, "torrents/delete", &[("hashes", "all")]).await;
+    assert_eq!(fixture.test.engine.torrents().await.unwrap().len(), 0);
 }

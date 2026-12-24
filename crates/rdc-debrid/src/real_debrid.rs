@@ -13,11 +13,11 @@ use tokio::sync::OnceCell;
 
 use crate::endpoint::Endpoint;
 use crate::error::DebridError;
-use crate::http::{DEFAULT_RATE_LIMIT_COOLDOWN, ProviderHttp};
+use crate::http::{DEFAULT_RATE_LIMIT_COOLDOWN, ProviderHttp, read_text};
 use crate::json;
 use crate::provider::{AvailableFile, DebridProvider, DebridUser, ProviderConfig, RemoteTorrent};
 use crate::text_rate_limit::classify_add_error;
-use crate::values::excerpt;
+use crate::values::{excerpt, repeated_page};
 
 /// API host used when no alternative hostname is configured.
 pub const DEFAULT_API_HOSTNAME: &str = "api.real-debrid.com";
@@ -91,7 +91,7 @@ impl RealDebrid {
     }
 
     /// Lists every torrent of the account, page by page until a page that
-    /// is not full.
+    /// is not full; a page that repeats the previous one is an error.
     ///
     /// The listing carries neither files nor reliable links for unfinished
     /// torrents; refreshing a torrent fetches its details when needed.
@@ -99,12 +99,18 @@ impl RealDebrid {
         let server_offset = self.server_offset().await?;
         let mut torrents = Vec::new();
         let mut offset = 0;
+        let mut previous_page = None;
         loop {
             let mut request = self.request(Method::GET, "torrents")?;
             if offset > 0 {
                 request = request.query(&[("offset", offset)]);
             }
             let page: Vec<TorrentInfo> = self.call(request.query(&[("limit", PAGE_SIZE)])).await?;
+            let first_id = page.first().map(|info| info.id.clone());
+            if first_id.is_some() && first_id == previous_page {
+                return Err(repeated_page("Real-Debrid"));
+            }
+            previous_page = first_id;
             let full = page.len() >= PAGE_SIZE;
             torrents.extend(page.into_iter().map(|info| info.into_remote(server_offset)));
             if !full {
@@ -334,9 +340,9 @@ impl RealDebrid {
     async fn execute(&self, request: RequestBuilder) -> Result<Option<String>, DebridError> {
         let response = self.http.send(request).await?;
         let status = response.status();
-        let text = response.text().await?;
+        let text = read_text(response).await?;
         if !status.is_success() {
-            return Err(api_error(status, &text));
+            return Err(self.endpoint.redact(api_error(status, &text)));
         }
         Ok((status != StatusCode::NO_CONTENT).then_some(text))
     }
@@ -350,10 +356,10 @@ impl RealDebrid {
             return Ok(T::default());
         };
         serde_json::from_str(&text).map_err(|error| {
-            DebridError::InvalidResponse(format!(
+            self.endpoint.redact(DebridError::InvalidResponse(format!(
                 "Unable to read the Real-Debrid response ({error}). Response was: {}",
                 excerpt(&text)
-            ))
+            )))
         })
     }
 }

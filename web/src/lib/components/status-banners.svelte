@@ -56,8 +56,12 @@
 		<Alert.Title>Debrid provider rate limit reached</Alert.Title>
 		<Alert.Description>
 			<p>
-				Processing is paused until {resumeAt.toLocaleTimeString()} ({secondsLeft}
-				{secondsLeft === 1 ? 'second' : 'seconds'} remaining).
+				Processing is paused until {resumeAt.toLocaleTimeString()}
+				<!-- A timer is not announced, so the alert is read once instead of every second. -->
+				<span role="timer">
+					({secondsLeft}
+					{secondsLeft === 1 ? 'second' : 'seconds'} remaining).
+				</span>
 			</p>
 		</Alert.Description>
 	</Alert.Root>

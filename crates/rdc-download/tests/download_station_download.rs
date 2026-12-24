@@ -2,6 +2,7 @@
 
 pub mod dsm;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use dsm::{FOLDER_CREATE, FakeDsm, GID, Reply, TASK_CREATE, TASK_GET, TASK_LIST, URL, task, tasks};
@@ -149,7 +150,11 @@ async fn creating_gives_up_after_five_attempts() {
     fake.create.always(Reply::Fail(401));
     let engine = engine(&fake, request(&fake, Some(GID)));
     let error = engine.start().await.expect_err("never created");
-    assert_eq!(error.message(), "Unable to download file");
+    assert_eq!(
+        error.message(),
+        "Unable to download file: SYNO.DownloadStation2.Task.create (version 1) failed with \
+         error 401: Max number of tasks reached"
+    );
     assert_eq!(fake.count(TASK_GET).await, 1);
     assert_eq!(fake.count(TASK_LIST).await, 5);
     assert_eq!(fake.count(TASK_CREATE).await, 5);
@@ -171,6 +176,30 @@ async fn creating_succeeds_on_the_fifth_attempt() {
     assert_eq!(fake.count(TASK_GET).await, 1);
     assert_eq!(fake.count(TASK_LIST).await, 5);
     assert_eq!(fake.count(TASK_CREATE).await, 5);
+}
+
+#[tokio::test]
+async fn a_task_a_busy_dsm_cannot_report_yet_is_still_adopted() {
+    let fake = FakeDsm::start().await;
+    fake.get.then(Reply::Fail(109)).then(Reply::Fail(117));
+    let gid = engine(&fake, request(&fake, Some(GID)))
+        .start()
+        .await
+        .expect("start");
+    assert_eq!(gid, GID);
+    assert_eq!(fake.task_calls().await, vec![TASK_GET.to_owned(); 3]);
+}
+
+#[tokio::test]
+async fn no_task_is_created_while_the_existing_ones_are_unknown() {
+    let fake = FakeDsm::start().await;
+    fake.list.then(Reply::Fail(117)).then(tasks(&[task(2, "")]));
+    let gid = engine(&fake, request(&fake, None))
+        .start()
+        .await
+        .expect("start");
+    assert_eq!(gid, GID);
+    assert_eq!(fake.count(TASK_CREATE).await, 0);
 }
 
 #[tokio::test]
@@ -302,6 +331,69 @@ async fn cancel_deletes_the_task() {
         engine.completion().outcome(),
         Some(Err(CANCELLED_MESSAGE.to_owned()))
     );
+    assert_eq!(fake.count("DownloadStation/task.cgi delete").await, 1);
+}
+
+#[tokio::test]
+async fn cancel_while_looking_for_an_earlier_task_deletes_it() {
+    let fake = FakeDsm::start().await;
+    Mock::given(method("GET"))
+        .and(path("/webapi/DownloadStation/task.cgi"))
+        .and(query_param("method", "get"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(8)))
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+    let engine = Arc::new(engine(&fake, request(&fake, Some(GID))));
+    let starting = Arc::clone(&engine);
+    let start = tokio::spawn(async move { starting.start().await });
+    while fake.count(TASK_GET).await == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    engine.cancel().await;
+    let error = tokio::time::timeout(Duration::from_secs(4), start)
+        .await
+        .expect("the start ends with the cancel")
+        .expect("task")
+        .expect_err("cancelled");
+    assert_eq!(error.message(), CANCELLED_MESSAGE);
+    assert_eq!(fake.count("DownloadStation/task.cgi delete").await, 1);
+}
+
+#[tokio::test]
+async fn a_failed_start_keeps_the_earlier_task() {
+    let fake = FakeDsm::start().await;
+    fake.get.always(Reply::Fail(109));
+    let engine = engine(&fake, request(&fake, Some(GID)));
+    engine.start().await.expect_err("always busy");
+    // The runner cancels a transfer whose start failed.
+    engine.cancel().await;
+    assert_eq!(fake.count("DownloadStation/task.cgi delete").await, 0);
+}
+
+#[tokio::test]
+async fn cancel_while_creating_deletes_the_new_task() {
+    let fake = FakeDsm::start().await;
+    Mock::given(method("GET"))
+        .and(path("/webapi/DownloadStation/task.cgi"))
+        .and(query_param("method", "create"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"success": true, "data": {"task_id": [GID]}}))
+                .set_delay(Duration::from_millis(300)),
+        )
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+    let engine = Arc::new(engine(&fake, request(&fake, None)));
+    let starting = Arc::clone(&engine);
+    let start = tokio::spawn(async move { starting.start().await });
+    while fake.count(TASK_CREATE).await == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    engine.cancel().await;
+    let error = start.await.expect("task").expect_err("cancelled");
+    assert_eq!(error.message(), CANCELLED_MESSAGE);
     assert_eq!(fake.count("DownloadStation/task.cgi delete").await, 1);
 }
 
@@ -443,6 +535,78 @@ async fn a_captcha_request_fails() {
         finish(&engine).await,
         Err("DownloadStation error: CaptchaNeeded".to_owned())
     );
+}
+
+#[tokio::test]
+async fn many_downloads_sign_in_once_when_their_session_expires() {
+    let fake = FakeDsm::start().await;
+    let sessions = SessionProvider::new();
+    let mut engines = Vec::new();
+    for _ in 0..40 {
+        let engine = DownloadStationDownload::new(
+            request(&fake, Some(GID)),
+            config(&fake),
+            sessions.clone(),
+        )
+        .with_poll_interval(Duration::from_millis(5))
+        .with_retry_step(Duration::from_millis(1));
+        engine.start().await.expect("start");
+        engines.push(engine);
+    }
+    assert_eq!(fake.count("entry.cgi login").await, 1);
+
+    std::fs::write(&fake.local, b"content").expect("file");
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"success": true, "data": {"sid": "renewed"}})),
+        )
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+    fake.get.always(tasks(&[task(5, "")]));
+    // Every call with the first session fails from now on.
+    Mock::given(query_param("_sid", "sid"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"success": false, "error": {"code": 119}})),
+        )
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+
+    for engine in &engines {
+        assert_eq!(finish(engine).await, Ok(()));
+    }
+    assert!(fake.count("entry.cgi login").await <= 2);
+}
+
+#[tokio::test]
+async fn a_busy_dsm_does_not_fail_the_download() {
+    let fake = FakeDsm::start().await;
+    std::fs::write(&fake.local, b"content").expect("file");
+    let engine = engine(&fake, request(&fake, Some(GID)));
+    engine.start().await.expect("start");
+    fake.get.always(tasks(&[task(5, "")]));
+    fake.get.then(Reply::Fail(109)).then(Reply::Fail(118));
+    assert_eq!(finish(&engine).await, Ok(()));
+}
+
+#[test]
+fn debug_output_hides_the_link_and_credentials() {
+    let request = DownloadStationRequest {
+        url: "https://dl.example/d/hunter2/file.mkv?token=hunter2".to_owned(),
+        ..DownloadStationRequest::default()
+    };
+    let config = DownloadStationConfig {
+        url: Some("http://proxy:hunter2@nas:5000".to_owned()),
+        password: Some("hunter2".to_owned()),
+        ..DownloadStationConfig::default()
+    };
+    let engine = DownloadStationDownload::new(request, config, SessionProvider::new());
+    let debug = format!("{engine:?}");
+    assert!(!debug.contains("hunter2"), "{debug}");
+    assert!(debug.contains("https://dl.example/"), "{debug}");
 }
 
 #[tokio::test]
