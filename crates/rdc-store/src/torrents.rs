@@ -155,6 +155,15 @@ impl<'store> Torrents<'store> {
         decode_rows(rows)
     }
 
+    /// Whether there is a visible torrent to follow, without decoding the queue.
+    pub async fn has_incomplete(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            r#"SELECT EXISTS(SELECT 1 FROM "Torrents" WHERE "Type" = 0 AND "Completed" IS NULL)"#,
+        )
+        .fetch_one(self.pool)
+        .await?)
+    }
+
     /// Like [`list`](Self::list), restricted to torrents that are not
     /// completed.
     ///
