@@ -319,7 +319,6 @@ fn trimmed_lines(bytes: &[u8]) -> String {
 mod tests {
     use std::{
         io::Write,
-        os::unix::fs::PermissionsExt,
         sync::{Arc, Mutex},
     };
 
@@ -405,18 +404,14 @@ mod tests {
         fs::write(&program, format!("#!/bin/sh\n{body}\n"))
             .await
             .expect("write completion script");
-        fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
-            .await
-            .expect("make completion script executable");
+        // Another parallel test can still hold the writable descriptor
+        // between fork and exec. Read the script instead of exec'ing that inode.
         let settings = CompletionSettings {
-            program: Some(
-                program
-                    .to_str()
-                    .expect("temporary script path is UTF-8")
-                    .to_owned(),
+            program: Some("/bin/sh".to_owned()),
+            arguments: Some(
+                shell_words::quote(program.to_str().expect("UTF-8 script path")).into_owned(),
             ),
             download_path: directory.path().join("downloads"),
-            ..CompletionSettings::default()
         };
         (directory, settings)
     }
@@ -709,10 +704,11 @@ mod tests {
         let (directory, mut settings) =
             script("printf '%s' \"$$\" > \"$1\"\nexec /bin/sleep 30").await;
         let pid_path = directory.path().join("child.pid");
-        settings.arguments = Some(
-            shell_words::quote(pid_path.to_str().expect("temporary PID path is UTF-8"))
-                .into_owned(),
-        );
+        let arguments = settings.arguments.as_mut().expect("script path");
+        arguments.push(' ');
+        arguments.push_str(&shell_words::quote(
+            pid_path.to_str().expect("UTF-8 PID path"),
+        ));
         let (task, logs) = start_logged(&settings, &torrent(), Duration::from_millis(500));
         assert!(
             !task.is_finished(),
