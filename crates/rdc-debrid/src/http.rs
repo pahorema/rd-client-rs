@@ -400,7 +400,11 @@ mod tests {
                 .await;
             let http = http(Duration::from_secs(5));
             let response = http
-                .send(http.client().request(verb, server.uri()).body("new torrent"))
+                .send(
+                    http.client()
+                        .request(verb, server.uri())
+                        .body("new torrent"),
+                )
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
