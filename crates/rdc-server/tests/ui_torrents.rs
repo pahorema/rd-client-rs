@@ -252,6 +252,28 @@ async fn torrent_changes_cover_add_update_retry_delete_and_errors() {
 }
 
 #[tokio::test]
+async fn invalid_or_truncated_multipart_uploads_are_client_errors() {
+    let (fixture, router) = fixture("").await;
+    for body in [
+        "--b\r\nContent-Disposition: form-data; name=\"formData\"\r\n\r\n{broken\r\n--b--\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ntruncated",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/Api/Torrents/UploadFile",
+                Body::from(body),
+                Some("multipart/form-data; boundary=b"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(fixture.engine.torrents().await.unwrap(), []);
+}
+
+#[tokio::test]
 async fn torrent_file_uploads_and_availability_checks() {
     let (fixture, router) = fixture("").await;
     let boundary = "rdc-boundary";
