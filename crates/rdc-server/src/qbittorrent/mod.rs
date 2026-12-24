@@ -404,11 +404,14 @@ async fn protected_request(
                 .map_err(internal)?;
             Ok(StatusCode::OK.into_response())
         }
-        "torrents/categories" => Ok(Json(models::categories(
-            &engine.torrents().await.map_err(internal)?,
-            &engine.settings(),
-        ))
-        .into_response()),
+        "torrents/categories" => {
+            let names = engine.torrent_categories().await.map_err(internal)?;
+            Ok(Json(models::categories(
+                names.iter().map(String::as_str),
+                &engine.settings(),
+            ))
+            .into_response())
+        }
         "torrents/createcategory" => {
             let name = params.get("category").unwrap_or_default().trim();
             if name.is_empty() {

@@ -526,11 +526,12 @@ pub(super) fn configured_categories(settings: &Settings) -> impl Iterator<Item =
 
 /// Configured categories and those of torrents, by their exact name: media managers look
 /// theirs up case-sensitively, and the engine writes to a directory of that name.
-pub(super) fn categories(torrents: &[Torrent], settings: &Settings) -> BTreeMap<String, Value> {
+pub(super) fn categories<'a>(
+    used: impl Iterator<Item = &'a str>,
+    settings: &'a Settings,
+) -> BTreeMap<String, Value> {
     let root = Root::new(settings);
-    let names: BTreeSet<&str> = torrents
-        .iter()
-        .filter_map(|torrent| torrent.category.as_deref())
+    let names: BTreeSet<&str> = used
         .filter(|name| !name.trim().is_empty())
         .chain(configured_categories(settings))
         .collect();
@@ -579,7 +580,10 @@ pub(super) fn sync(torrents: &[Torrent], engine: &Engine) -> serde_json::Result<
     let locations = Locations::new(&settings, torrents);
     let downloaded = engine.session_downloaded_bytes();
     serde_json::to_vec(&MainData {
-        categories: categories(torrents, &settings),
+        categories: categories(
+            torrents.iter().filter_map(|t| t.category.as_deref()),
+            &settings,
+        ),
         full_update: true,
         rid: 0,
         server_state: json!({
@@ -827,7 +831,10 @@ mod tests {
         };
         let torrents = [torrent("Movies"), torrent("TV"), torrent(" ")];
         assert_eq!(
-            json!(categories(&torrents, &settings)),
+            json!(categories(
+                torrents.iter().filter_map(|t| t.category.as_deref()),
+                &settings
+            )),
             json!({
                 "Movies": {"name": "Movies", "savePath": "/media/Movies"},
                 "TV": {"name": "TV", "savePath": "/media/TV"},

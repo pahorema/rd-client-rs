@@ -40,6 +40,11 @@ impl Engine {
         Ok(self.inner.store.torrents().list().await?)
     }
 
+    /// Category names used by local torrents, excluding configured but unused categories.
+    pub async fn torrent_categories(&self) -> Result<Vec<String>, EngineError> {
+        Ok(self.inner.store.torrents().categories().await?)
+    }
+
     /// Loads a torrent including its payload and refreshes its provider mirror when present.
     ///
     /// # Errors

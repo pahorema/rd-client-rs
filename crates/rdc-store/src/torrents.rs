@@ -120,6 +120,15 @@ impl<'store> Torrents<'store> {
         })
     }
 
+    /// Distinct category names without loading any provider metadata or downloads.
+    pub async fn categories(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            r#"SELECT DISTINCT "Category" FROM "Torrents" WHERE "Type" = 0 AND "Category" IS NOT NULL"#,
+        )
+        .fetch_all(self.pool)
+        .await?)
+    }
+
     /// All visible rows in queue order, without downloads or payloads.
     pub async fn list_rows(&self) -> Result<Vec<Torrent>> {
         decode_rows(sqlx::query(ALL_ROWS).fetch_all(self.pool).await?)

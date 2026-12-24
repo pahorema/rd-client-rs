@@ -55,6 +55,28 @@ async fn live_reader_tracks_commits_not_uncommitted_writes_or_failed_reads() {
 }
 
 #[tokio::test]
+async fn categories_preserve_case_and_ignore_hidden_rows() {
+    let (_dir, store) = temp_store().await;
+    for (key, category, kind) in [
+        (FIRST, "TV", 0),
+        (SECOND, "tv", 0),
+        (THIRD, "tv", 0),
+        (FOURTH, "hidden", 1),
+    ] {
+        insert_torrent_row(&store.pool, key, key, "2026-01-01 10:00:00+00:00", kind).await;
+        sqlx::query(r#"UPDATE "Torrents" SET "Category" = ? WHERE "TorrentId" = ?"#)
+            .bind(category)
+            .bind(key)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+    let mut names = store.torrents().categories().await.unwrap();
+    names.sort();
+    assert_eq!(names, ["TV", "tv"]);
+}
+
+#[tokio::test]
 async fn list_orders_by_priority_then_added_instant() {
     let (_dir, store) = temp_store().await;
     let pool = &store.pool;
