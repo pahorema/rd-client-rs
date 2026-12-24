@@ -264,6 +264,7 @@ impl Partial {
         write_all_at(&self.file, &checkpoint.encode(), slot)?;
         saved.generation = checkpoint.generation;
         saved.positions = checkpoint.positions;
+        tracing::trace!(generation = saved.generation, "HTTP checkpoint saved");
         Ok(())
     }
 
