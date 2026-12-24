@@ -118,15 +118,17 @@ async fn downloads_a_file_and_reports_its_size() {
 }
 
 #[tokio::test]
-async fn invalid_links_fail_to_start() {
-    let (_tx, rx) = watch::channel(config());
-    let download = HttpDownload::new("not a url", "/tmp/never", rx);
-    let error = download.start().await.expect_err("invalid link");
-    assert_eq!(error.message(), "Invalid download link not a url");
-    assert_eq!(
-        download.completion().outcome(),
-        Some(Err("Invalid download link not a url".to_owned()))
-    );
+async fn invalid_links_fail_to_start_without_exposing_credentials() {
+    for link in ["not a url", "ftp://user:password@host/secret?token=private"] {
+        let (_tx, rx) = watch::channel(config());
+        let download = HttpDownload::new(link, "/tmp/never", rx);
+        let error = download.start().await.expect_err("invalid link");
+        assert_eq!(error.message(), "Invalid download link");
+        assert_eq!(
+            download.completion().outcome(),
+            Some(Err("Invalid download link".to_owned()))
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

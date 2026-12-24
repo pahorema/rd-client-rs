@@ -179,9 +179,7 @@ impl DownloadEngine for HttpDownload {
         }
         let url = match Url::parse(self.shared.url.trim()) {
             Ok(url) if matches!(url.scheme(), "http" | "https") => url,
-            _ => {
-                return Err(self.fail_start(format!("Invalid download link {}", self.shared.url)));
-            }
+            _ => return Err(self.fail_start("Invalid download link".to_owned())),
         };
         let task = tokio::spawn(run(Arc::clone(&self.shared), url));
         let shared = Arc::clone(&self.shared);
