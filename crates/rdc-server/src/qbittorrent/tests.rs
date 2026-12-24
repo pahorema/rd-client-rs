@@ -1212,11 +1212,14 @@ async fn indexer_links_may_redirect_to_a_magnet() {
     let url = format!("{}/other", server.uri());
     let (status, _) = post_form(&app, &cookie, "torrents/add", &[("urls", &url)]).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
-    let url = format!("{}/download", server.uri());
+    let url = format!("{}/download?passkey=private", server.uri());
     assert_eq!(
         post_form(&app, &cookie, "torrents/add", &[("urls", &url)]).await,
         (StatusCode::OK, "Ok.".to_owned())
     );
+    let requests = server.received_requests().await.unwrap();
+    let redirect = requests.iter().find(|r| r.url.path() == "/magnet").unwrap();
+    assert!(!redirect.headers.contains_key("referer"));
     let torrent = fixture.test.engine.torrents().await.unwrap().pop().unwrap();
     assert_eq!(torrent.rd_name.as_deref(), Some("Movie1"));
     assert!(!torrent.is_file);

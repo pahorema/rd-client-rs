@@ -642,6 +642,8 @@ async fn fetch_torrent_file(url: &str) -> anyhow::Result<Source> {
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(60))
                 .redirect(reqwest::redirect::Policy::limited(5))
+                // The indexer's download URL can include a private tracker key.
+                .referer(false)
                 .user_agent(concat!("rd-client/", env!("CARGO_PKG_VERSION")))
                 .build()
         })
