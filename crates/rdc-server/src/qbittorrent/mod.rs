@@ -302,7 +302,11 @@ async fn protected_request(
         "torrents/info" => {
             let query = Query {
                 category: params.get("category").map(str::to_owned),
-                hashes: split_hashes(params.get("hashes").unwrap_or_default()),
+                hashes: params
+                    .get("hashes")
+                    .filter(|value| !value.trim().eq_ignore_ascii_case("all"))
+                    .map(split_hashes)
+                    .unwrap_or_default(),
                 filter: params
                     .get("filter")
                     .unwrap_or_default()
