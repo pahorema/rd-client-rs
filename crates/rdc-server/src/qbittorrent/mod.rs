@@ -1,25 +1,29 @@
 //! Torrent-client HTTP endpoints for media-manager integrations.
 
 mod binding;
+mod locations;
 mod models;
 mod preferences;
 
 #[cfg(test)]
 mod tests;
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Request, State},
     http::{StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use rdc_engine::{DeleteOptions, Engine, TorrentTemplate, WaitOutcome};
-use rdc_model::TorrentFinishedAction;
-use serde_json::{Value, json};
+use rdc_engine::{DeleteOptions, Engine, EngineError, TorrentTemplate, WaitOutcome};
+use rdc_model::{Torrent, TorrentFinishedAction, TorrentStatus};
+use serde_json::json;
+use tokio::{sync::Mutex, time::Instant};
+use uuid::Uuid;
 
 use crate::{
     app::internal,
@@ -27,6 +31,11 @@ use crate::{
     http::{ApiError, UPLOAD_BODY_LIMIT},
 };
 use binding::{Params, bad_request};
+use locations::Root;
+use models::Query;
+
+/// Request body limit of the signed-in endpoints, enough to name some 20,000 hashes.
+const HASHES_BODY_LIMIT: usize = 1024 * 1024;
 
 /// All registered templates, including both qBittorrent path prefixes and the version endpoint.
 pub const PATHS: &[&str] = &[
@@ -98,6 +107,8 @@ struct Context {
     engine: Engine,
     sessions: Sessions,
     policy: AuthPolicy,
+    /// Serializes changes of the category list, which is stored as one setting.
+    categories: Arc<Mutex<()>>,
 }
 
 /// Creates the qBittorrent routes, applying session protection to every non-public endpoint.
@@ -115,6 +126,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         engine,
         sessions,
         policy: policy.clone(),
+        categories: Arc::default(),
     };
     let mut public =
         Router::<Context>::new().route("/version/api", get(version_api).post(version_api));
@@ -127,6 +139,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(
                 get(public_request).post(public_request),
             );
         }
+        let limit = DefaultBodyLimit::max(HASHES_BODY_LIMIT);
         for name in [
             "app/shutdown",
             "app/preferences",
@@ -144,7 +157,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         ] {
             protected = protected.route(
                 &format!("{prefix}{name}"),
-                get(protected_request).post(protected_request),
+                get(protected_request).post(protected_request).layer(limit),
             );
         }
         for name in [
@@ -161,7 +174,10 @@ pub fn router<S: Clone + Send + Sync + 'static>(
             "torrents/setforcestart",
             "torrents/topprio",
         ] {
-            protected = protected.route(&format!("{prefix}{name}"), post(protected_request));
+            protected = protected.route(
+                &format!("{prefix}{name}"),
+                post(protected_request).layer(limit),
+            );
         }
         protected = protected.route(
             &format!("{prefix}torrents/add"),
@@ -211,8 +227,22 @@ async fn public_request(
     }
 }
 
-fn hashes(params: &Params) -> Result<impl Iterator<Item = &str>, ApiError> {
-    Ok(params.required("hashes")?.split('|'))
+/// Lower-case hashes of a `|`-separated list, each once.
+fn split_hashes(list: &str) -> BTreeSet<String> {
+    list.split('|')
+        .map(|hash| hash.trim().to_ascii_lowercase())
+        .filter(|hash| !hash.is_empty())
+        .collect()
+}
+
+/// Hashes an action applies to; `None` when the request names `all` torrents.
+fn targets(params: &Params) -> Result<Option<BTreeSet<String>>, ApiError> {
+    let list = params.required("hashes")?;
+    Ok((!list.trim().eq_ignore_ascii_case("all")).then(|| split_hashes(list)))
+}
+
+fn encoded(json: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], json).into_response()
 }
 
 async fn protected_request(
@@ -256,7 +286,7 @@ async fn protected_request(
         | "torrents/createtags"
         | "torrents/setforcestart" => Ok(StatusCode::OK.into_response()),
         "app/preferences" => Ok(Json(preferences::response(
-            engine,
+            &engine.settings(),
             &state
                 .sessions
                 .user_name(&user)
@@ -265,53 +295,51 @@ async fn protected_request(
                 .unwrap_or_default(),
         ))
         .into_response()),
-        "app/defaultsavepath" => Ok(models::save_path(&engine.settings()).into_response()),
-        "torrents/info" | "torrents/count" => {
-            let settings = engine.settings();
+        "app/defaultsavepath" => Ok(Root::new(&engine.settings())
+            .path()
+            .to_owned()
+            .into_response()),
+        "torrents/info" => {
+            let query = Query {
+                category: params.get("category").map(str::to_owned),
+                hashes: split_hashes(params.get("hashes").unwrap_or_default()),
+                filter: params
+                    .get("filter")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                sort: params
+                    .get("sort")
+                    .filter(|field| !field.is_empty())
+                    .map(str::to_owned),
+                reverse: params.boolean("reverse")?,
+                limit: params.integer("limit")?.unwrap_or_default(),
+                offset: params.integer("offset")?.unwrap_or_default(),
+            };
             let torrents = engine.torrents().await.map_err(internal)?;
-            let count = name == "torrents/count";
-            let category = params
-                .get("category")
-                .filter(|value| !count && !value.trim().is_empty())
-                .map(str::to_owned);
-            let hashes: BTreeSet<String> = params
-                .get("hashes")
-                .filter(|_| !count)
-                .unwrap_or_default()
-                .split('|')
-                .filter(|v| !v.is_empty())
-                .map(str::to_ascii_lowercase)
-                .collect();
-            let filter = params.get("filter").map(str::to_owned);
             let engine = engine.clone();
-            // Content paths of completed torrents look at the download directory.
-            let infos = tokio::task::spawn_blocking(move || {
-                torrents
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, torrent)| {
-                        category.as_deref().is_none_or(|category| {
-                            torrent.category.as_deref().unwrap_or_default() == category
-                        })
-                    })
-                    .filter(|(_, torrent)| {
-                        hashes.is_empty() || hashes.contains(&torrent.hash.to_ascii_lowercase())
-                    })
-                    .map(|(index, torrent)| models::info(torrent, &engine, &settings, index + 1))
-                    .filter(|item| models::matches_filter(item, filter.as_deref()))
-                    .collect::<Vec<Value>>()
-            })
-            .await
-            .map_err(internal)?;
-            if count {
-                Ok(Json(json!(infos.len())).into_response())
-            } else {
-                Ok(Json(infos).into_response())
-            }
+            // Content paths look at the download directory, and encoding a large library
+            // would hold up other requests.
+            tokio::task::spawn_blocking(move || models::list(&torrents, &engine, &query))
+                .await
+                .map_err(internal)?
+                .map(encoded)
+                .map_err(internal)
+        }
+        "torrents/count" => {
+            let filter = params
+                .get("filter")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let torrents = engine.torrents().await.map_err(internal)?;
+            let engine = engine.clone();
+            let count =
+                tokio::task::spawn_blocking(move || models::count(&torrents, &engine, &filter))
+                    .await
+                    .map_err(internal)?;
+            Ok(Json(count).into_response())
         }
         "torrents/files" | "torrents/properties" | "torrents/trackers" => {
-            let hash = params.required("hash")?;
-            let torrent = engine.torrent_by_hash(hash).await.map_err(internal)?;
+            let torrent = find(engine, params.required("hash")?).await?;
             let Some(torrent) = torrent else {
                 return if name == "torrents/trackers" {
                     Ok(Json(json!([])).into_response())
@@ -322,75 +350,36 @@ async fn protected_request(
             let value = match name.as_str() {
                 "torrents/files" => models::files(&torrent),
                 "torrents/properties" => models::properties(&torrent, engine, &engine.settings()),
-                _ => {
-                    let kind = torrent
-                        .client_kind
-                        .map_or_else(String::new, |kind| kind.to_string());
-                    let host = torrent.rd_host.as_deref().unwrap_or(&kind);
-                    json!([{"url":format!("http://{host}/**").to_lowercase(),
-                        "status":"Working","num_peers":torrent.rd_seeders.unwrap_or(1),
-                        "msg":format!("Fake Tracker for {kind}")}])
-                }
+                _ => models::trackers(&torrent),
             };
             Ok(Json(value).into_response())
         }
-        "torrents/pause"
-        | "torrents/resume"
-        | "torrents/topprio"
-        | "torrents/delete"
-        | "torrents/setcategory" => {
-            let delete_files = if name == "torrents/delete" {
-                params.boolean("deletefiles")?
-            } else {
-                false
+        "torrents/pause" | "torrents/resume" | "torrents/topprio" | "torrents/setcategory" => {
+            let hashes = match targets(&params)? {
+                Some(hashes) => hashes,
+                None => engine
+                    .torrents()
+                    .await
+                    .map_err(internal)?
+                    .into_iter()
+                    .map(|torrent| torrent.hash)
+                    .collect(),
             };
-            for hash in hashes(&params)? {
+            for hash in &hashes {
                 match name.as_str() {
-                    "torrents/pause" => engine.pause(hash).await.map_err(internal)?,
-                    "torrents/resume" => engine.resume(hash).await.map_err(internal)?,
-                    "torrents/topprio" => {
-                        engine.set_priority(hash, Some(1)).await.map_err(internal)?;
-                    }
-                    "torrents/setcategory" => engine
-                        .set_category(
-                            hash,
-                            Some(params.get("category").unwrap_or_default().to_owned()),
-                        )
-                        .await
-                        .map_err(internal)?,
+                    "torrents/pause" => engine.pause(hash).await,
+                    "torrents/resume" => engine.resume(hash).await,
+                    "torrents/topprio" => engine.set_priority(hash, Some(1)).await,
                     _ => {
-                        if let Some(torrent) =
-                            engine.torrent_by_hash(hash).await.map_err(internal)?
-                        {
-                            let options =
-                                match engine.settings().integrations.default.finished_action {
-                                    TorrentFinishedAction::None => continue,
-                                    TorrentFinishedAction::RemoveAllTorrents => DeleteOptions {
-                                        data: true,
-                                        provider: true,
-                                        local_files: delete_files,
-                                    },
-                                    TorrentFinishedAction::RemoveProvider => DeleteOptions {
-                                        data: false,
-                                        provider: true,
-                                        local_files: delete_files,
-                                    },
-                                    TorrentFinishedAction::RemoveClient => DeleteOptions {
-                                        data: true,
-                                        provider: false,
-                                        local_files: delete_files,
-                                    },
-                                };
-                            engine
-                                .delete(torrent.torrent_id, options)
-                                .await
-                                .map_err(internal)?;
-                        }
+                        let category = params.get("category").unwrap_or_default();
+                        engine.set_category(hash, Some(category.to_owned())).await
                     }
                 }
+                .map_err(internal)?;
             }
             Ok(StatusCode::OK.into_response())
         }
+        "torrents/delete" => delete(engine, &params).await,
         "torrents/add" => add(engine, params).await,
         "torrents/fileprio" => {
             let hash = params.required("hash")?;
@@ -425,23 +414,16 @@ async fn protected_request(
             if name.contains(',') {
                 return Err(bad_request("Invalid category name"));
             }
+            let _guard = state.categories.lock().await;
             let settings = engine.settings();
-            let mut categories = settings
-                .general
-                .categories
-                .as_deref()
-                .unwrap_or_default()
-                .split(',')
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            if !categories.iter().any(|value| value == name) {
-                categories.push(name.to_owned());
+            let mut categories: Vec<_> = models::configured_categories(&settings).collect();
+            if !categories.contains(&name) {
+                categories.push(name);
+                engine
+                    .update_setting("General:Categories", Some(&categories.join(",")))
+                    .await
+                    .map_err(internal)?;
             }
-            engine
-                .update_setting("General:Categories", Some(&categories.join(",")))
-                .await
-                .map_err(internal)?;
             Ok(StatusCode::OK.into_response())
         }
         "torrents/removecategories" => {
@@ -451,19 +433,13 @@ async fn protected_request(
                 .split('\n')
                 .map(str::trim)
                 .collect();
-            if names.iter().any(|name| !name.is_empty()) {
-                let settings = engine.settings();
-                let categories = settings
-                    .general
-                    .categories
-                    .as_deref()
-                    .unwrap_or_default()
-                    .split(',')
-                    .filter(|v| !v.is_empty() && !names.contains(v))
-                    .collect::<Vec<_>>()
-                    .join(",");
+            let _guard = state.categories.lock().await;
+            let settings = engine.settings();
+            let (removed, kept): (Vec<_>, Vec<_>) =
+                models::configured_categories(&settings).partition(|name| names.contains(name));
+            if !removed.is_empty() {
                 engine
-                    .update_setting("General:Categories", Some(&categories))
+                    .update_setting("General:Categories", Some(&kept.join(",")))
                     .await
                     .map_err(internal)?;
             }
@@ -473,66 +449,165 @@ async fn protected_request(
         "sync/maindata" => {
             let torrents = engine.torrents().await.map_err(internal)?;
             let engine = engine.clone();
-            let main = tokio::task::spawn_blocking(move || {
-                models::sync(&torrents, &engine, &engine.settings())
-            })
-            .await
-            .map_err(internal)?;
-            Ok(Json(main).into_response())
+            tokio::task::spawn_blocking(move || models::sync(&torrents, &engine))
+                .await
+                .map_err(internal)?
+                .map(encoded)
+                .map_err(internal)
         }
         "transfer/info" => Ok(Json(models::transfer(engine)).into_response()),
         _ => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
 
-async fn add(engine: &Engine, params: Params) -> Result<Response, ApiError> {
+/// The torrent with this hash. While the provider refuses to be asked about it, for example
+/// during a cooldown, the torrent is returned as last seen instead of looking missing.
+async fn find(engine: &Engine, hash: &str) -> Result<Option<Torrent>, ApiError> {
+    match engine.torrent_by_hash(hash).await {
+        Err(EngineError::Provider(_)) => {
+            let torrents = engine.torrents().await.map_err(internal)?;
+            Ok(torrents
+                .into_iter()
+                .find(|torrent| torrent.hash.eq_ignore_ascii_case(hash)))
+        }
+        result => result.map_err(internal),
+    }
+}
+
+/// Deletes torrents as the finished action allows. One that cannot be deleted does not keep
+/// the others; its error is returned at the end.
+async fn delete(engine: &Engine, params: &Params) -> Result<Response, ApiError> {
+    let local_files = params.boolean("deletefiles")?;
+    let hashes = targets(params)?;
+    let (data, provider) = match engine.settings().integrations.default.finished_action {
+        TorrentFinishedAction::None => return Ok(StatusCode::OK.into_response()),
+        TorrentFinishedAction::RemoveAllTorrents => (true, true),
+        TorrentFinishedAction::RemoveProvider => (false, true),
+        TorrentFinishedAction::RemoveClient => (true, false),
+    };
+    let options = DeleteOptions {
+        data,
+        provider,
+        local_files,
+    };
+    let mut failure = None;
+    for torrent in engine.torrents().await.map_err(internal)? {
+        if hashes
+            .as_ref()
+            .is_none_or(|hashes| hashes.contains(&torrent.hash.to_ascii_lowercase()))
+            && let Err(error) = engine.delete(torrent.torrent_id, options).await
+        {
+            let error = internal(error);
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or_else(|| Ok(StatusCode::OK.into_response()), Err)
+}
+
+/// What `torrents/add` is asked to add.
+enum Source {
+    File(Bytes),
+    Magnet(String),
+    /// HTTP address of a torrent file, or of a redirect to a magnet link.
+    Link(String),
+}
+
+/// Reads every source of the request, so that an invalid one is refused before any is added.
+fn sources(params: &mut Params) -> Result<Vec<Source>, ApiError> {
+    let files = std::mem::take(&mut params.files);
+    let mut sources: Vec<_> = files.into_iter().map(Source::File).collect();
+    for url in params.get("urls").unwrap_or_default().lines() {
+        let url = url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+        sources.push(if scheme.eq_ignore_ascii_case("magnet") {
+            Source::Magnet(url.to_owned())
+        } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            Source::Link(url.to_owned())
+        } else {
+            return Err(bad_request("Invalid torrent link format"));
+        });
+    }
+    if sources.is_empty() {
+        return Err(bad_request("urls or torrents is required"));
+    }
+    Ok(sources)
+}
+
+/// Adds every source, then answers `Fails.` if any was refused by rd-client or the provider.
+async fn add(engine: &Engine, mut params: Params) -> Result<Response, ApiError> {
+    let settings = engine.settings();
     let mut template = TorrentTemplate::from_defaults(
-        &engine.settings().integrations.default,
-        engine.settings().download_client.client,
+        &settings.integrations.default,
+        settings.download_client.client,
     );
     template.finished_action = TorrentFinishedAction::None;
     if let Some(category) = params.get("category") {
-        template.category = Some(category.to_owned());
+        template.category = Some(category.trim().to_owned());
     }
     if let Some(priority) = params.integer("priority")? {
         template.priority = Some(priority);
     }
-    for bytes in &params.files {
-        let torrent = engine
-            .add_torrent_file(bytes, template.clone())
-            .await
-            .map_err(internal)?;
-        if !wait(engine, torrent.torrent_id).await? {
-            return Ok("Fails.".into_response());
-        }
-    }
-    if let Some(urls) = params.get("urls") {
-        if urls.trim().is_empty() {
-            return Err(bad_request("urls is required"));
-        }
-        for raw in urls.split('\n') {
-            let url = raw.trim();
-            let torrent = if url.starts_with("magnet") {
-                engine
-                    .add_magnet(url, template.clone())
-                    .await
-                    .map_err(internal)?
-            } else if url.starts_with("http") {
-                let bytes = download_torrent_file(url).await?;
-                engine
-                    .add_torrent_file(&bytes, template.clone())
-                    .await
-                    .map_err(internal)?
-            } else {
-                return Err(bad_request(format!("Invalid torrent link format {url}")));
-            };
-            if !wait(engine, torrent.torrent_id).await? {
-                return Ok("Fails.".into_response());
+    let sources = sources(&mut params)?;
+    // Shared by all sources: media managers give up on the request after 100 seconds.
+    let deadline = Instant::now() + DEQUEUE_TIMEOUT;
+    let mut added = Vec::with_capacity(sources.len());
+    let mut refused = false;
+    let mut failure = None;
+    for source in sources {
+        match add_source(engine, source, template.clone()).await {
+            Ok(Some(id)) => added.push(id),
+            Ok(None) => refused = true,
+            Err(error) => {
+                failure.get_or_insert(error);
             }
         }
-        return Ok("Ok.".into_response());
     }
-    Ok(StatusCode::OK.into_response())
+    for id in added {
+        match accepted(engine, id, deadline).await {
+            Ok(accepted) => refused |= !accepted,
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None if refused => Ok("Fails.".into_response()),
+        None => Ok("Ok.".into_response()),
+    }
+}
+
+/// Queues one source and returns the torrent's id, or `None` when it is invalid or banned.
+async fn add_source(
+    engine: &Engine,
+    source: Source,
+    template: TorrentTemplate,
+) -> Result<Option<Uuid>, ApiError> {
+    let source = match source {
+        Source::Link(url) => download_torrent_file(&url).await?,
+        source => source,
+    };
+    let result = match &source {
+        Source::File(bytes) => engine.add_torrent_file(bytes, template).await,
+        Source::Magnet(link) | Source::Link(link) => engine.add_magnet(link, template).await,
+    };
+    match result {
+        Ok(torrent) => Ok(Some(torrent.torrent_id)),
+        Err(EngineError::Message(message)) => {
+            // The message quotes the link or its trackers, which may carry a passkey.
+            let reason = if message.starts_with("Cannot add torrent") {
+                "banned tracker"
+            } else {
+                "invalid magnet link or torrent file"
+            };
+            tracing::warn!(reason, "Refused a torrent of the qBittorrent API");
+            Ok(None)
+        }
+        Err(error) => Err(internal(error)),
+    }
 }
 
 /// Largest `.torrent` file `torrents/add` downloads from a URL.
@@ -544,7 +619,7 @@ static TORRENT_FILE_CLIENT: tokio::sync::OnceCell<reqwest::Client> =
 
 /// Downloads a `.torrent` file for `torrents/add`, answering 502 with a generic message on
 /// failure; the cause is logged without the URL, which may carry a tracker passkey.
-async fn download_torrent_file(url: &str) -> Result<Vec<u8>, ApiError> {
+async fn download_torrent_file(url: &str) -> Result<Source, ApiError> {
     fetch_torrent_file(url).await.map_err(|error| {
         let host = url::Url::parse(url)
             .ok()
@@ -555,7 +630,8 @@ async fn download_torrent_file(url: &str) -> Result<Vec<u8>, ApiError> {
     })
 }
 
-async fn fetch_torrent_file(url: &str) -> anyhow::Result<Vec<u8>> {
+/// Follows a link of an indexer, which leads to a torrent file or redirects to a magnet link.
+async fn fetch_torrent_file(url: &str) -> anyhow::Result<Source> {
     let client = TORRENT_FILE_CLIENT
         .get_or_try_init(|| async {
             reqwest::Client::builder()
@@ -572,6 +648,22 @@ async fn fetch_torrent_file(url: &str) -> anyhow::Result<Vec<u8>> {
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(reqwest::Error::without_url)?;
+    if response.status().is_redirection() {
+        // The client follows only redirects to HTTP addresses.
+        let magnet = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .filter(|location| {
+                location
+                    .split_once(':')
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("magnet"))
+            });
+        return match magnet {
+            Some(link) => Ok(Source::Magnet(link.to_owned())),
+            None => anyhow::bail!("the response redirects to an unsupported address"),
+        };
+    }
     let limit = TORRENT_FILE_LIMIT as u64;
     if response
         .content_length()
@@ -590,23 +682,35 @@ async fn fetch_torrent_file(url: &str) -> anyhow::Result<Vec<u8>> {
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(Source::File(body.into()))
 }
 
-async fn wait(engine: &Engine, id: uuid::Uuid) -> Result<bool, ApiError> {
-    let result = engine
-        .wait_until_dequeued(id, models::DEQUEUE_TIMEOUT)
+/// How long `torrents/add` waits for the provider to take the torrents.
+#[cfg(not(test))]
+const DEQUEUE_TIMEOUT: Duration = Duration::from_secs(90);
+#[cfg(test)]
+const DEQUEUE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Whether the provider took the torrent, or it is still queued at the deadline.
+async fn accepted(engine: &Engine, id: Uuid, deadline: Instant) -> Result<bool, ApiError> {
+    // Late torrents still get one look, since the provider may already have refused them.
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    match engine
+        .wait_until_dequeued(id, left)
         .await
-        .map_err(internal)?;
-    match result {
+        .map_err(internal)?
+    {
         WaitOutcome::TimedOut => Ok(true),
         WaitOutcome::Missing | WaitOutcome::Shutdown => Ok(false),
-        WaitOutcome::Dequeued | WaitOutcome::Completed => {
-            let torrent = engine.torrent(id).await.map_err(internal)?;
-            Ok(torrent.is_some_and(|torrent| {
-                torrent.error.is_none()
-                    && torrent.rd_status != Some(rdc_model::TorrentStatus::Error)
-            }))
-        }
+        WaitOutcome::Dequeued | WaitOutcome::Completed => match engine.torrent(id).await {
+            Ok(torrent) => Ok(torrent.is_some_and(|torrent| {
+                torrent.error.is_none() && torrent.rd_status != Some(TorrentStatus::Error)
+            })),
+            // The provider has the torrent and only refuses to report on it for now.
+            Err(EngineError::Provider(_)) => Ok(true),
+            Err(error) => Err(internal(error)),
+        },
     }
 }
