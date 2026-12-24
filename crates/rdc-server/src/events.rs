@@ -177,6 +177,9 @@ async fn stream(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 #[cfg(test)]
+mod benchmark;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rdc_engine::testing::TestEngine;
