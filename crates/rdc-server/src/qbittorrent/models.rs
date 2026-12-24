@@ -7,7 +7,7 @@ use std::{
 };
 
 use rdc_engine::{DownloadStats, Engine};
-use rdc_model::{Download, RemoteFile, Torrent, TorrentStatus, paths, settings::Settings};
+use rdc_model::{Torrent, TorrentStatus, paths, settings::Settings};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -157,6 +157,7 @@ struct HostTransfer {
 impl HostTransfer {
     fn of(torrent: &Torrent, engine: &Engine) -> Self {
         let files = LazyCell::new(|| torrent.files());
+        let sizes = LazyCell::new(|| paths::FileSizes::new(&files, torrent.downloads.len()));
         let mut transfer = Self {
             done: 0,
             total: 0,
@@ -172,7 +173,7 @@ impl HostTransfer {
                 engine.download_stats(download.download_id)
             };
             let total = match i64::try_from(stats.bytes_total).unwrap_or(i64::MAX) {
-                0 => file_size(&files, download),
+                0 => sizes.get(download).unwrap_or(0),
                 total => total,
             };
             let done = if finished {
@@ -202,20 +203,6 @@ impl HostTransfer {
         } else {
             0.0
         }
-    }
-}
-
-/// Size the provider reports for a download; 0 unless exactly one file matches.
-fn file_size(files: &[RemoteFile], download: &Download) -> i64 {
-    let Some(name) = paths::file_name(download).filter(|name| !name.trim().is_empty()) else {
-        return 0;
-    };
-    let mut matches = files
-        .iter()
-        .filter(|file| !file.path.trim().is_empty() && file.path.ends_with(&name));
-    match (matches.next(), matches.next()) {
-        (Some(file), None) => file.bytes.max(0),
-        _ => 0,
     }
 }
 
@@ -639,7 +626,7 @@ pub(super) fn sync(torrents: &[Torrent], engine: &Engine) -> serde_json::Result<
 mod tests {
     use super::*;
     use rdc_engine::testing::TestEngine;
-    use rdc_model::Provider;
+    use rdc_model::{Download, Provider, RemoteFile};
 
     const SEP: char = std::path::MAIN_SEPARATOR;
 
