@@ -174,7 +174,7 @@
 					<Card.Content>
 						<Field.Group class="max-w-2xl gap-6">
 							{#each entries as entry (entry.key)}
-								{@const index = catalogue.indexOf(entry)}
+								{const index = $derived(catalogue.indexOf(entry))}
 								<SettingField bind:setting={catalogue[index]} error={errors[entry.key]}>
 									{#snippet extra()}
 										{#if entry.key === 'DownloadClient:Aria2cSecret'}

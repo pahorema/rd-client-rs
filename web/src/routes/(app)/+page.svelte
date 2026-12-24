@@ -293,7 +293,7 @@
 		</Table.Root>
 	</div>
 {:else}
-	{@const sortLabel = columns.find((column) => column.field === sort.field)?.label}
+	{const sortLabel = $derived(columns.find((column) => column.field === sort.field)?.label)}
 	<div class="flex items-center gap-2 px-3">
 		<Label class="mr-auto font-normal">
 			{@render selectAll()}
