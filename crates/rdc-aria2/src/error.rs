@@ -1,5 +1,8 @@
 //! Errors returned by the aria2 client.
 
+/// Longest part of a response body kept in an error.
+const BODY_EXCERPT_CHARS: usize = 300;
+
 /// Failure of an aria2 RPC call.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -14,8 +17,9 @@ pub enum Error {
     #[error("failed to build the HTTP client: {0}")]
     ClientBuild(#[source] reqwest::Error),
     /// The request could not be sent or the response could not be read (after all retries).
-    #[error("request to aria2 failed: {0}")]
-    Transport(#[source] reqwest::Error),
+    // The message already carries the causes, so they are not repeated as a source.
+    #[error("request to aria2 failed: {}", describe(.0))]
+    Transport(reqwest::Error),
     /// aria2 answered with a JSON-RPC error object.
     #[error("aria2 error {code}: {message}")]
     Rpc {
@@ -29,9 +33,12 @@ pub enum Error {
     Status {
         /// HTTP status code of the response.
         status: u16,
-        /// Raw response body.
+        /// Start of the response body (at most 300 characters).
         body: String,
     },
+    /// The response body is longer than any aria2 answer.
+    #[error("the response from aria2 is too long")]
+    TooLong,
     /// The response carried neither a result nor an error.
     #[error("no response received from aria2")]
     EmptyResponse,
@@ -41,7 +48,7 @@ pub enum Error {
         /// Parse failure.
         #[source]
         source: serde_json::Error,
-        /// Raw response body.
+        /// Start of the response body (at most 300 characters).
         body: String,
     },
 }
@@ -54,4 +61,32 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Whether aria2 rejected the call because the RPC secret is missing or wrong. aria2 has
+    /// no error code for it, only the message.
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Rpc { message, .. } if message == "Unauthorized")
+    }
+}
+
+/// The start of `body`, for quoting an unexpected response: a whole one may hold megabytes of
+/// download links.
+pub(crate) fn excerpt(body: &str) -> String {
+    let end = body
+        .char_indices()
+        .nth(BODY_EXCERPT_CHARS)
+        .map_or(body.len(), |(end, _)| end);
+    body[..end].to_owned()
+}
+
+/// Joins an error and its sources into one line.
+fn describe(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
