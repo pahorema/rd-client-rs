@@ -411,9 +411,9 @@
 					<Field.Field data-invalid={includeError ? true : undefined}>
 						<Field.Label for="include">Include files (regular expression)</Field.Label>
 						<Input id="include" bind:value={torrent.includeRegex} onblur={verifyRegex} />
-						<Field.Description
-							>Only download matching files. Use this or exclude, not both.</Field.Description
-						>
+						<Field.Description>
+							Only download matching files. Use this or exclude, not both.
+						</Field.Description>
 						{#if includeError}<Field.Error>{includeError}</Field.Error>{/if}
 					</Field.Field>
 					<Field.Field data-invalid={excludeError ? true : undefined}>

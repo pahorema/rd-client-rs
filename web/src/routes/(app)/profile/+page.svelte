@@ -112,9 +112,9 @@
 	<Card.Root>
 		<Card.Header>
 			<Card.Title>Sign-in credentials</Card.Title>
-			<Card.Description
-				>Change the username and password used to sign in to RD Client.</Card.Description
-			>
+			<Card.Description>
+				Change the username and password used to sign in to RD Client.
+			</Card.Description>
 		</Card.Header>
 		<Card.Content>
 			<form onsubmit={save}>
@@ -153,9 +153,9 @@
 					{:else if saved}
 						<Alert.Root class="text-green-700 dark:text-green-500">
 							<CircleCheckIcon />
-							<Alert.Description class="text-current"
-								>Your credentials have been updated.</Alert.Description
-							>
+							<Alert.Description class="text-current">
+								Your credentials have been updated.
+							</Alert.Description>
 						</Alert.Root>
 					{/if}
 					<div>
