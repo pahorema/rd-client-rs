@@ -169,8 +169,10 @@
 				<p>
 					It was deleted, possibly from another client. <a
 						href={resolve('')}
-						class="underline underline-offset-4">Back to the torrents</a
+						class="underline underline-offset-4"
 					>
+						Back to the torrents
+					</a>
 				</p>
 			</Alert.Description>
 		</Alert.Root>
@@ -374,9 +376,9 @@
 									<Table.Cell class="break-all whitespace-normal">
 										{decodeUrl(download.link ?? download.path)}
 									</Table.Cell>
-									<Table.Cell class="text-right tabular-nums"
-										>{download.size != null ? formatSize(download.size) : ''}</Table.Cell
-									>
+									<Table.Cell class="text-right tabular-nums">
+										{download.size != null ? formatSize(download.size) : ''}
+									</Table.Cell>
 									<Table.Cell class={download.error ? 'text-destructive' : ''}>
 										{downloadStatusText(download)}
 									</Table.Cell>
@@ -391,9 +393,9 @@
 													<dt class="text-muted-foreground">Unrestricted link</dt>
 													<dd class="break-all">
 														{#if download.link}
-															<ExternalLink href={download.link}
-																>{decodeUrl(download.link)}</ExternalLink
-															>
+															<ExternalLink href={download.link}>
+																{decodeUrl(download.link)}
+															</ExternalLink>
 														{/if}
 													</dd>
 													{@render item('Provider link', download.path)}
