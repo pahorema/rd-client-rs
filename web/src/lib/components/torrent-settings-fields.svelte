@@ -28,8 +28,9 @@
 			bind:value={draft.downloadClient}
 			placeholder={placeholder ?? 'Select…'}
 		/>
-		<Field.Description>Used to download the files from the provider to your host.</Field.Description
-		>
+		<Field.Description>
+			Used to download the files from the provider to your host.
+		</Field.Description>
 	</Field.Field>
 
 	<Field.Field>
@@ -82,11 +83,12 @@
 				bind:value={draft.downloadRetryAttempts}
 				{placeholder}
 			/>
-			<Field.Description
-				>Times a failed download is retried before it is marked failed.</Field.Description
-			>
-			{#if errors.downloadRetryAttempts}<Field.Error>{errors.downloadRetryAttempts}</Field.Error
-				>{/if}
+			<Field.Description>
+				Times a failed download is retried before it is marked failed.
+			</Field.Description>
+			{#if errors.downloadRetryAttempts}<Field.Error>
+					{errors.downloadRetryAttempts}
+				</Field.Error>{/if}
 		</Field.Field>
 
 		<Field.Field data-invalid={errors.torrentRetryAttempts ? true : undefined}>

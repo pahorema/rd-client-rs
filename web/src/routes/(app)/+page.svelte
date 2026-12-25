@@ -268,15 +268,17 @@
 						<Table.Cell class="max-w-md font-medium break-all whitespace-normal">
 							<a
 								href={resolve('/(app)/torrent/[id]', { id: torrent.torrentId })}
-								class="hover:underline">{torrent.rdName ?? torrent.hash}</a
+								class="hover:underline"
 							>
+								{torrent.rdName ?? torrent.hash}
+							</a>
 						</Table.Cell>
 						<Table.Cell>{torrent.category ?? ''}</Table.Cell>
 						<Table.Cell class="text-right tabular-nums">{torrent.priority ?? ''}</Table.Cell>
 						<Table.Cell class="text-right tabular-nums">{torrent.rdSeeders ?? ''}</Table.Cell>
-						<Table.Cell class="text-right tabular-nums"
-							>{formatNumber(torrent.filesCount)}</Table.Cell
-						>
+						<Table.Cell class="text-right tabular-nums">
+							{formatNumber(torrent.filesCount)}
+						</Table.Cell>
 						<Table.Cell class="text-right tabular-nums">
 							{formatNumber(torrent.downloadsCount)}
 						</Table.Cell>
@@ -291,7 +293,7 @@
 		</Table.Root>
 	</div>
 {:else}
-	{@const sortLabel = columns.find((column) => column.field === sort.field)?.label}
+	{const sortLabel = $derived(columns.find((column) => column.field === sort.field)?.label)}
 	<div class="flex items-center gap-2 px-3">
 		<Label class="mr-auto font-normal">
 			{@render selectAll()}
@@ -338,25 +340,26 @@
 					<a
 						href={resolve('/(app)/torrent/[id]', { id: torrent.torrentId })}
 						class="text-sm font-medium break-all hover:underline"
-						>{torrent.rdName ?? torrent.hash}</a
 					>
+						{torrent.rdName ?? torrent.hash}
+					</a>
 					<TorrentProgress {torrent} />
 					<p class="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
 						{#if torrent.category}<span>{torrent.category}</span>{/if}
 						<span>{formatSize(torrent.rdSize)}</span>
-						<span
-							>{formatNumber(torrent.filesCount)}
-							{torrent.filesCount === 1 ? 'file' : 'files'}</span
-						>
-						<span
-							>{formatNumber(torrent.downloadsCount)}
-							{torrent.downloadsCount === 1 ? 'download' : 'downloads'}</span
-						>
+						<span>
+							{formatNumber(torrent.filesCount)}
+							{torrent.filesCount === 1 ? 'file' : 'files'}
+						</span>
+						<span>
+							{formatNumber(torrent.downloadsCount)}
+							{torrent.downloadsCount === 1 ? 'download' : 'downloads'}
+						</span>
 						{#if torrent.rdSeeders != null}
-							<span
-								>{formatNumber(torrent.rdSeeders)}
-								{torrent.rdSeeders === 1 ? 'seeder' : 'seeders'}</span
-							>
+							<span>
+								{formatNumber(torrent.rdSeeders)}
+								{torrent.rdSeeders === 1 ? 'seeder' : 'seeders'}
+							</span>
 						{/if}
 					</p>
 				</div>

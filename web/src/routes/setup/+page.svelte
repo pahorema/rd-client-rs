@@ -84,8 +84,9 @@
 		{:else if step === 1}
 			<Card.Header>
 				<Card.Title>Welcome</Card.Title>
-				<Card.Description>Create the account you will use to sign in to RD Client.</Card.Description
-				>
+				<Card.Description>
+					Create the account you will use to sign in to RD Client.
+				</Card.Description>
 			</Card.Header>
 			<Card.Content>
 				<form onsubmit={createAccount}>

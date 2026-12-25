@@ -302,7 +302,9 @@
 					{:else if fileCheck.available && fileCheck.available.length > 0}
 						<ul class="grid max-h-96 gap-1 overflow-y-auto rounded-lg border p-1 text-sm">
 							{#each fileCheck.available as file, index (index)}
-								{@const excluded = regexSelection != null && !regexSelection.has(file.filename)}
+								{const excluded = $derived(
+									regexSelection != null && !regexSelection.has(file.filename)
+								)}
 								<li class="rounded px-2 py-1 hover:bg-muted">
 									{#if torrent.downloadAction === TorrentDownloadAction.DownloadManual}
 										<Label class="flex items-center gap-2 font-normal">
@@ -411,9 +413,9 @@
 					<Field.Field data-invalid={includeError ? true : undefined}>
 						<Field.Label for="include">Include files (regular expression)</Field.Label>
 						<Input id="include" bind:value={torrent.includeRegex} onblur={verifyRegex} />
-						<Field.Description
-							>Only download matching files. Use this or exclude, not both.</Field.Description
-						>
+						<Field.Description>
+							Only download matching files. Use this or exclude, not both.
+						</Field.Description>
 						{#if includeError}<Field.Error>{includeError}</Field.Error>{/if}
 					</Field.Field>
 					<Field.Field data-invalid={excludeError ? true : undefined}>
