@@ -158,14 +158,11 @@ struct LockedInput {
 }
 
 fn is_lock_conflict(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::WouldBlock {
-        return true;
-    }
     #[cfg(windows)]
     if matches!(error.raw_os_error(), Some(32 | 33)) {
         return true;
     }
-    false
+    error.kind() == io::ErrorKind::WouldBlock
 }
 
 async fn read_stable(
