@@ -820,30 +820,31 @@ async fn a_chunk_the_server_refuses_waits_for_another_connection() {
     let refusals = Arc::new(AtomicUsize::new(0));
     let server = {
         let data = Arc::clone(&data);
-        // The first chunk is refused more often than one connection may retry, while the
-        // second one takes longer than all those retries.
-        TestServer::start(move |request| match request.range() {
-            Some((0, Some(end))) if end > 0 && refusals.fetch_add(1, Ordering::SeqCst) < 6 => {
-                Reply::status(503)
+        TestServer::start(move |request| {
+            if let Some((0, Some(end))) = request.range()
+                && end > 0
+            {
+                match refusals.fetch_add(1, Ordering::SeqCst) {
+                    // Let the other connection make progress even with zero retry jitter.
+                    0 => return Reply::status(503).header("Retry-After", "1"),
+                    1..=5 => return Reply::status(503),
+                    _ => {}
+                }
             }
-            Some((start, _)) if start > 0 => {
-                let options = FileOptions {
-                    write_size: 512,
-                    write_delay: Duration::from_millis(50),
-                    ..FileOptions::default()
-                };
-                file_reply(&data, request, &options)
-            }
-            _ => file_reply(&data, request, &FileOptions::default()),
+            file_reply(&data, request, &FileOptions::default())
         })
         .await
     };
-    let fast = InternalConfig {
+    // Keep the second 35 KiB chunk busy for five seconds, longer than the
+    // maximum four seconds of backoff. Throttle the client rather than
+    // delaying server writes close to the per-read timeout on loaded runners.
+    let limited = InternalConfig {
         timeout_ms: 100,
+        max_speed: 7 * 1024,
         parallel_connections: 2,
         ..two_chunks()
     };
-    let (run, outcome) = download(&server.url("/file.bin"), fast).await;
+    let (run, outcome) = download(&server.url("/file.bin"), limited).await;
     assert_eq!(outcome, Ok(()));
     assert_downloaded(&run, &data);
     // Six refusals, the successful request and the other chunk.
