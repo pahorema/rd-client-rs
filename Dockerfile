@@ -10,7 +10,7 @@ COPY web/ ./
 RUN bun run build
 
 # Keep the Rust version in step with rust-toolchain.toml.
-FROM rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS server
+FROM rust:1.101.0-alpine3.24@sha256:35e1d77c3d3b5ba76e45a220f399bb331f6fdec5542b902bbbf76f4cd5c925ac AS server
 # Use the image's toolchain (its RUST_VERSION) instead of installing the channel again.
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 RUN apk add --no-cache build-base cmake perl linux-headers
