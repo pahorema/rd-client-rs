@@ -91,7 +91,14 @@ pub(crate) fn spawn(engine: &Engine) -> Vec<JoinHandle<()>> {
     let tick = tokio::spawn(async move {
         tick_loop(runner).await;
     });
-    vec![provider, watch, disk_job, update_job, rate_job, tick]
+    let seeder = engine.clone();
+    let seeds = tokio::spawn(async move {
+        tokio::select! {
+            () = seeder.inner.cancel.cancelled() => {},
+            () = crate::seeding::run(&seeder) => {},
+        }
+    });
+    vec![provider, watch, disk_job, update_job, rate_job, tick, seeds]
 }
 
 pub(crate) async fn tick_loop(engine: Engine) {

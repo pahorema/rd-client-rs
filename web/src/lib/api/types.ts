@@ -234,6 +234,12 @@ export interface Version {
 	version: string;
 }
 
+/** Independent handoffs survive removal from RD Client. */
+export interface SeedingStatus {
+	pending: number;
+	latest: string | null;
+}
+
 /** Version information of a reachable aria2 instance. */
 export interface Aria2Version {
 	version: string;

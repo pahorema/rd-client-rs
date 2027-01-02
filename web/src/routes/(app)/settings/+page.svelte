@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { errorMessage, settings as settingsApi } from '#lib/api/index.js';
-	import type { Setting } from '#lib/api/types.js';
+	import type { SeedingStatus, Setting } from '#lib/api/types.js';
+	import OptionSelect from '#lib/components/option-select.svelte';
 	import SettingField from '#lib/components/setting-field.svelte';
 	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -9,7 +10,7 @@
 	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { formatSpeed } from '#lib/format.js';
-	import { settingErrors, settingsTabs, settingUpdates } from '#lib/settings-form.js';
+	import { enumOptions, settingErrors, settingsTabs, settingUpdates } from '#lib/settings-form.js';
 	import CircleAlertIcon from '@lucide/svelte/icons/circle-alert';
 	import CircleCheckIcon from '@lucide/svelte/icons/circle-check';
 	import { onMount } from 'svelte';
@@ -25,6 +26,29 @@
 	let validated = $state(false);
 	let running = $state<string | null>(null);
 	const outcomes = $state<Record<string, Outcome>>({});
+	let seeding = $state<SeedingStatus | null>(null);
+	let statusError = $state<string | null>(null);
+
+	$effect(() => {
+		if (active !== 'Seeding') return;
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout>;
+		async function refresh() {
+			try {
+				seeding = await settingsApi.seeding(controller.signal);
+				statusError = null;
+			} catch (e) {
+				if (!controller.signal.aborted) statusError = errorMessage(e);
+			} finally {
+				if (!controller.signal.aborted) timer = setTimeout(refresh, 5000);
+			}
+		}
+		void refresh();
+		return () => {
+			controller.abort();
+			clearTimeout(timer);
+		};
+	});
 
 	const tabs = $derived(catalogue ? settingsTabs(catalogue) : []);
 	const errors: Record<string, string> = $derived(
@@ -68,7 +92,16 @@
 		saving = true;
 
 		try {
-			await settingsApi.update(settingUpdates(catalogue));
+			const updates = settingUpdates(catalogue);
+			await settingsApi.update(updates);
+			for (const entry of catalogue) {
+				if (
+					(entry.key === 'Seeding:ApiKey' || entry.key === 'Seeding:Password') &&
+					entry.value &&
+					entry.value === updates.find((item) => item.key === entry.key)?.value
+				)
+					entry.value = null;
+			}
 			saveOutcome = { ok: true, text: 'Settings saved.' };
 		} catch (e) {
 			saveOutcome = { ok: false, text: errorMessage(e) };
@@ -118,6 +151,17 @@
 				`Write speed: ${formatSpeed(await settingsApi.testWriteSpeed(diagnostics.signal))}`
 		}
 	];
+
+	function testSeeding() {
+		const entries =
+			catalogue?.filter(
+				(s) => s.key.startsWith('Seeding:') || s.key === 'DownloadClient:DownloadPath'
+			) ?? [];
+		void run('seeding', async () => {
+			await settingsApi.testSeeding(settingUpdates(entries), diagnostics.signal);
+			return 'Connected to qBittorrent. Hardlinks work on this filesystem.';
+		});
+	}
 
 	function testAria2() {
 		void run('aria2', async () => {
@@ -173,8 +217,30 @@
 					{/if}
 					<Card.Content>
 						<Field.Group class="max-w-2xl gap-6">
+							{#if tab.key === 'Seeding'}
+								<div class="rounded-lg border bg-muted/30 px-4 py-3 text-sm" aria-live="polite">
+									{#if statusError}
+										<p class="text-destructive">{statusError}</p>
+									{:else if seeding}
+										<div class="flex flex-wrap items-center justify-between gap-2">
+											<span class="font-medium">Handoff queue</span>
+											<span class="tabular-nums">{seeding.pending} pending</span>
+										</div>
+										{#if seeding.latest}
+											<p class="mt-1 break-all text-muted-foreground">{seeding.latest}</p>
+										{/if}
+									{:else}
+										<Spinner />
+									{/if}
+								</div>
+							{/if}
 							{#each entries as entry (entry.key)}
 								{const index = $derived(catalogue.indexOf(entry))}
+								{#if entry.key === 'Seeding:Url'}
+									<h3 class="border-t pt-5 text-base font-semibold">Connection</h3>
+								{:else if entry.key === 'Seeding:SeedPath'}
+									<h3 class="border-t pt-5 text-base font-semibold">Files and categories</h3>
+								{/if}
 								<SettingField bind:setting={catalogue[index]} error={errors[entry.key]}>
 									{#snippet extra()}
 										{#if entry.key === 'DownloadClient:Aria2cSecret'}
@@ -194,6 +260,45 @@
 									{/snippet}
 								</SettingField>
 							{/each}
+							{#if tab.key === 'Seeding'}
+								<div class="grid justify-items-start gap-2">
+									<Button
+										size="sm"
+										variant="outline"
+										disabled={running != null}
+										onclick={testSeeding}
+									>
+										{#if running === 'seeding'}<Spinner />{/if}
+										Test connection and hardlinks
+									</Button>
+									{@render outcome(outcomes.seeding)}
+								</div>
+								{const cleanup = $derived(
+									catalogue.findIndex(
+										(entry) => entry.key === 'Integrations:Default:FinishedAction'
+									)
+								)}
+								{#if cleanup >= 0}
+									<h3 class="border-t pt-5 text-base font-semibold">Provider cleanup</h3>
+									<Field.Field>
+										<Field.Label for="seeding-cleanup">
+											When Radarr or Sonarr removes a download
+										</Field.Label>
+										<OptionSelect
+											id="seeding-cleanup"
+											options={enumOptions(catalogue[cleanup])}
+											value={Number(catalogue[cleanup].value)}
+											onValueChange={(value) => {
+												if (catalogue) catalogue[cleanup].value = value;
+											}}
+										/>
+										<Field.Description>
+											Shared with qBittorrent / *darr. Removal from the provider does not wait for
+											local seeding.
+										</Field.Description>
+									</Field.Field>
+								{/if}
+							{/if}
 							{#if tab.key === 'General'}
 								<Field.Field>
 									<Field.Label>Magnet link handler</Field.Label>

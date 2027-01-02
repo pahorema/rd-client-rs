@@ -173,6 +173,38 @@ Requests that a browser sends on behalf of another site (an `Origin` or
 `Referer` that does not match the host) are rejected; scripts and tools that
 call the API directly send neither header and are not affected.
 
+### Seed completed downloads in qBittorrent
+
+In **Settings → Seeding**, enter the Web UI URL of a separate qBittorrent 5.x
+instance as seen by RD Client, and its API key or username and password. Saved
+secrets stay on the server. Use **Clear** to remove a saved credential before
+changing endpoints. Protect the database and backups like the provider key.
+
+Choose a dedicated directory mounted at the same absolute path in both clients,
+on the download filesystem. Enter the input categories (default `radarr,sonarr`)
+and a separate qBittorrent category outside media manager control (default
+`rd-seeding`). **Test connection and hardlinks** checks the unsaved settings
+without adding torrents. Enable seeding and save. No restart is required.
+Disabling pauses new handoffs, not torrents already seeding in qBittorrent.
+
+Only use this for torrents you may share and where the tracker permits the
+provider and client. Use a private seed directory; both processes need access.
+Before reporting completion, rd-client hardlinks local downloads and queues the
+original torrent or magnet. This does not delay import for network requests or
+hash checks. The queue survives import, deletion from rd-client and restarts.
+Symlink downloads and provider imports without torrent metadata are not seeded.
+
+qBittorrent fetches magnet metadata only, checks the linked files and starts
+only after a complete match. Incomplete torrents stay stopped; review the log
+and the seeding category. Existing torrents in other paths are left alone.
+If hardlinking fails, the regular import still proceeds and the error is logged.
+Removing the seeding files does not remove independent library links.
+
+For Sonarr/Radarr, enable removal of completed downloads and choose **Remove
+Torrent From Client And Provider** under Integrations to also release the
+provider slot on the media manager's removal request. This does not wait for
+local seeding and also applies to manual API removals.
+
 ## Building from source
 
 Requirements: Rust (the version in `rust-toolchain.toml`), a C++ compiler (for

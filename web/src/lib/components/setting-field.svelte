@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Setting } from '#lib/api/types.js';
 	import OptionSelect from '#lib/components/option-select.svelte';
+	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -54,6 +55,20 @@
 						setting.value = raw === '' ? null : Number(raw);
 					}}
 				/>
+			{:else if setting.key === 'Seeding:ApiKey' || setting.key === 'Seeding:Password'}
+				<div class="flex items-center gap-2">
+					<Input
+						{id}
+						type="password"
+						autocomplete="new-password"
+						placeholder={setting.value === null ? 'Saved · type to replace' : ''}
+						value={String(setting.value ?? '')}
+						oninput={(event) => (setting.value = event.currentTarget.value)}
+					/>
+					{#if setting.value === null}
+						<Button variant="outline" size="sm" onclick={() => (setting.value = '')}>Clear</Button>
+					{/if}
+				</div>
 			{:else}
 				<Input
 					{id}

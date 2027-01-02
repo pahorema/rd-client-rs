@@ -35,6 +35,7 @@ macro_rules! torrent_columns {
     };
 }
 
+mod seeding;
 mod writes;
 
 pub use self::writes::{NewTorrent, RetryOnError};

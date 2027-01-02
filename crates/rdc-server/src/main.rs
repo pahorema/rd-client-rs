@@ -43,6 +43,8 @@ async fn serve(config: &Config) -> anyhow::Result<()> {
                 Some(settings.provider.api_key.clone()),
                 Some(settings.download_client.aria2c_secret.clone()),
                 settings.download_client.download_station_password.clone(),
+                Some(settings.seeding.api_key.clone()),
+                Some(settings.seeding.password.clone()),
             ];
             listener_logs.set_secrets(secrets.into_iter().flatten());
         })),

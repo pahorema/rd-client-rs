@@ -77,6 +77,8 @@ pub(crate) struct Inner {
     pub poll_changed: Notify,
     pub updater: UpdateChecker,
     options: EngineOptions,
+    pub seed_ready: Notify,
+    pub seed_result: RwLock<Option<String>>,
     settings_lock: Mutex<()>,
     jobs: Mutex<Vec<JoinHandle<()>>>,
     pub internal_config: watch::Sender<InternalConfig>,
@@ -124,6 +126,8 @@ impl Engine {
                 poll_changed: Notify::new(),
                 synology_sessions: rdc_synology::SessionProvider::new(),
                 options,
+                seed_ready: Notify::new(),
+                seed_result: RwLock::new(None),
                 settings_lock: Mutex::new(()),
                 jobs: Mutex::new(Vec::new()),
                 internal_config,
@@ -253,6 +257,26 @@ impl Engine {
                 }
             }
         }
+        if previous.seeding != next.seeding {
+            next.seeding
+                .validate(&previous.seeding, false)
+                .map_err(|msg| EngineError::Message(msg.into()))?;
+            if (previous.seeding.category != next.seeding.category
+                || previous.seeding.root != next.seeding.root)
+                && !self
+                    .inner
+                    .store
+                    .torrents()
+                    .pending_seeds()
+                    .await?
+                    .is_empty()
+            {
+                return Err(EngineError::Message(
+                    "Wait for pending handoffs before changing the seeding directory or category."
+                        .into(),
+                ));
+            }
+        }
         let rebuilt = if previous.provider == next.provider {
             None
         } else {
@@ -273,6 +297,9 @@ impl Engine {
             .send_replace(internal_config(&next));
         self.inner.disk_config.send_replace(disk_config(&next));
         self.inner.watch_config.send_replace(watch_config(&next));
+        if next.seeding != previous.seeding {
+            self.inner.seed_ready.notify_one();
+        }
         self.inner.poll_changed.notify_one();
         drop(provider_guard);
         self.notify_settings(next);

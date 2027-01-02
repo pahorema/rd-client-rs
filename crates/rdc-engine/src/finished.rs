@@ -25,14 +25,19 @@ impl Engine {
             if !is_complete(&torrent) {
                 return Ok(());
             }
-            torrents
-                .update_complete(
-                    torrent.torrent_id,
-                    None,
-                    Some(jiff::Timestamp::now()),
-                    RetryOnError::Schedule,
-                )
-                .await?;
+            // The very first completed response can trigger an import and a
+            // deleteFiles request. Pin the files before publishing that state.
+            let (torrent, queued) = self.queue_seed(torrent).await?;
+            if !queued {
+                torrents
+                    .update_complete(
+                        torrent.torrent_id,
+                        None,
+                        Some(jiff::Timestamp::now()),
+                        RetryOnError::Schedule,
+                    )
+                    .await?;
+            }
             torrent
         };
         let settings = self.settings();

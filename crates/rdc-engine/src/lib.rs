@@ -16,6 +16,7 @@ mod finished;
 mod operations;
 mod options;
 mod registry;
+mod seeding;
 mod startup;
 mod sync;
 mod tick;

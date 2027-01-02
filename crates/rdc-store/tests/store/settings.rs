@@ -37,7 +37,6 @@ async fn seeding_an_empty_table_stores_every_default() {
     let test = TestStore::new().await;
     test.store.settings().seed().await.expect("seed");
     let stored = rows(&test.raw().await).await;
-    assert_eq!(stored.len(), 100);
     assert_eq!(
         stored.len(),
         catalogue()
@@ -184,5 +183,5 @@ async fn updates_write_only_existing_keys() {
     assert_eq!(value("Provider:ApiKey"), Some(Some("KEY".to_owned())));
     assert_eq!(value("Not:A:Setting"), None);
     assert_eq!(value("Missing"), None);
-    assert_eq!(stored.len(), 100);
+    assert_eq!(stored.len(), default_rows().len());
 }

@@ -140,6 +140,13 @@ CREATE TABLE "TorrentPayloads" (
     CONSTRAINT "FK_TorrentPayloads_Torrents_TorrentId" FOREIGN KEY ("TorrentId") REFERENCES "Torrents" ("TorrentId")
 );
 
+CREATE TABLE "SeedJobs" (
+    "JobId" TEXT NOT NULL CONSTRAINT "PK_SeedJobs" PRIMARY KEY,
+    "Hash" TEXT NOT NULL,
+    "IsFile" INTEGER NOT NULL,
+    "Content" TEXT NOT NULL
+);
+
 CREATE INDEX "IX_AspNetRoleClaims_RoleId" ON "AspNetRoleClaims" ("RoleId");
 CREATE UNIQUE INDEX "RoleNameIndex" ON "AspNetRoles" ("NormalizedName");
 CREATE INDEX "IX_AspNetUserClaims_UserId" ON "AspNetUserClaims" ("UserId");

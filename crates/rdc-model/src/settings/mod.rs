@@ -13,6 +13,7 @@ mod field;
 mod general;
 mod listing;
 mod provider;
+mod seeding;
 mod value;
 mod watch;
 
@@ -26,6 +27,7 @@ pub use self::download_client::DownloadClientSettings;
 pub use self::general::GeneralSettings;
 pub use self::listing::SettingEntry;
 pub use self::provider::ProviderSettings;
+pub use self::seeding::SeedingSettings;
 pub use self::value::{SettingKind, SettingValue, stored_text_from_json};
 pub use self::watch::WatchSettings;
 
@@ -45,6 +47,8 @@ pub struct Settings {
     pub gui: GuiSettings,
     /// `Watch:*`, including `Watch:Default:*`.
     pub watch: WatchSettings,
+    /// Optional handoff to a real qBittorrent instance.
+    pub seeding: SeedingSettings,
 }
 
 /// Error returned when a stored row cannot be applied.
@@ -70,6 +74,7 @@ pub enum ApplySettingError {
 /// The group a stored key belongs to, with the setting name inside it.
 enum Target<'key> {
     General(&'key str),
+    Seeding(&'key str),
     DownloadClient(&'key str),
     Provider(&'key str),
     ProviderDefault(&'key str),
@@ -84,6 +89,7 @@ impl<'key> Target<'key> {
         let (group, name) = key.split_once(':')?;
         match group {
             "General" => Some(Self::General(name)),
+            "Seeding" => Some(Self::Seeding(name)),
             "DownloadClient" => Some(Self::DownloadClient(name)),
             "Provider" => Some(match name.strip_prefix("Default:") {
                 Some(name) => Self::ProviderDefault(name),
@@ -123,6 +129,7 @@ impl Settings {
     pub fn apply(&mut self, key: &str, raw: Option<&str>) -> Result<(), ApplySettingError> {
         let result = match Target::of(key) {
             Some(Target::General(name)) => self.general.apply_leaf(name, raw),
+            Some(Target::Seeding(name)) => self.seeding.apply_leaf(name, raw),
             Some(Target::DownloadClient(name)) => self.download_client.apply_leaf(name, raw),
             Some(Target::Provider(name)) => self.provider.apply_leaf(name, raw),
             Some(Target::ProviderDefault(name)) => self.provider.default.apply_leaf(name, raw),
@@ -150,6 +157,7 @@ impl Settings {
     pub fn value(&self, key: &str) -> Option<SettingValue> {
         match Target::of(key)? {
             Target::General(name) => self.general.leaf_value(name),
+            Target::Seeding(name) => self.seeding.leaf_value(name),
             Target::DownloadClient(name) => self.download_client.leaf_value(name),
             Target::Provider(name) => self.provider.leaf_value(name),
             Target::ProviderDefault(name) => self.provider.default.leaf_value(name),
@@ -395,13 +403,13 @@ mod tests {
                 ("Gui:Default", None, 77),
                 ("Watch", Some("Watch"), 91),
                 ("Watch:Default", Some("Import Defaults"), 96),
+                ("Seeding", Some("Seeding"), 110),
             ]
         );
-        assert_eq!(catalogue().len(), 110);
         let stored: Vec<&str> = Settings::new().stored_rows().map(|(key, _)| key).collect();
-        assert_eq!(stored.len(), 100);
         let unique: std::collections::HashSet<&str> = stored.iter().copied().collect();
-        assert_eq!(unique.len(), 100);
+        assert_eq!(unique.len(), stored.len());
+        assert_eq!(catalogue().len(), groups.len() + stored.len());
         for (index, descriptor) in catalogue().iter().enumerate().skip(1) {
             let parent = descriptor.key().rsplit_once(':').map(|(parent, _)| parent);
             let preceding = catalogue()[..index]

@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor/*"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -31,6 +31,7 @@ rdc-model = { path = "crates/rdc-model" }
 rdc-synology = { path = "crates/rdc-synology" }
 reqwest = { version = "0.13", default-features = false }
 rust-embed = "8"
+same-file = "1"
 semver = "1"
 serde = { version = "1", default-features = false }
 serde_json = "1"

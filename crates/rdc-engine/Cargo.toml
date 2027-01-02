@@ -25,7 +25,8 @@ rdc-download = { path = "../rdc-download" }
 rdc-store = { path = "../rdc-store" }
 rdc-synology.workspace = true
 rdc-torrent = { path = "../rdc-torrent" }
-reqwest = { workspace = true, features = ["rustls", "json"] }
+reqwest = { workspace = true, features = ["rustls", "json", "form", "multipart", "query"] }
+same-file.workspace = true
 semver.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

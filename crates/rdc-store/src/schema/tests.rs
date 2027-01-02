@@ -560,6 +560,7 @@ async fn new_databases_have_the_expected_tables_and_indexes() {
         ("table", "AspNetUserTokens"),
         ("table", "AspNetUsers"),
         ("table", "Downloads"),
+        ("table", "SeedJobs"),
         ("table", "Settings"),
         ("table", "TorrentPayloads"),
         ("table", "Torrents"),

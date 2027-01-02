@@ -8,6 +8,7 @@ import type {
 	Profile,
 	Provider,
 	RateLimitStatus,
+	SeedingStatus,
 	Setting,
 	SettingUpdate,
 	SettingValue,
@@ -60,6 +61,9 @@ export const settings = {
 		request<null>('Api/Settings', { method: 'PUT', json: [{ key, value }] }),
 	profile: () => request<Profile>('Api/Settings/Profile'),
 	version: () => request<Version>('Api/Settings/Version'),
+	seeding: (signal?: AbortSignal) => request<SeedingStatus>('Api/Settings/Seeding', { signal }),
+	testSeeding: (values: SettingUpdate[], signal?: AbortSignal) =>
+		request<null>('Api/Settings/TestSeeding', { method: 'POST', json: values, signal }),
 	testPath: (path: string, signal?: AbortSignal) =>
 		request<null>('Api/Settings/TestPath', { method: 'POST', json: { path }, signal }),
 	/** Resolves with the measured download speed in bytes per second. */

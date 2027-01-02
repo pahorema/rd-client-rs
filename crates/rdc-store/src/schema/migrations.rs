@@ -58,4 +58,5 @@ pub(crate) const MIGRATIONS: &[Migration] = migrations![
     "20261107000000_Torrents_Fix_Legacy_DownloadClient",
     "20261107000001_Torrents_Add_Hash_Index",
     "20261224000000_Torrents_Index_Incomplete",
+    "20270102000000_SeedJobs",
 ];

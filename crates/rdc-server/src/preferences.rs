@@ -25,6 +25,8 @@ pub(crate) const PATHS: &[&str] = &[
     "/api/settings/testdownloadspeed",
     "/api/settings/testwritespeed",
     "/api/settings/testaria2cconnection",
+    "/api/settings/seeding",
+    "/api/settings/testseeding",
 ];
 
 /// Settings, profile and diagnostic routes requiring the authentication policy.
@@ -37,6 +39,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(PATHS[4], get(test_download_speed))
         .route(PATHS[5], get(test_write_speed))
         .route(PATHS[6], post(test_aria2c_connection))
+        .route(PATHS[7], get(seeding))
+        .route(PATHS[8], post(test_seeding))
 }
 
 #[derive(Deserialize)]
@@ -60,17 +64,40 @@ async fn list(State(state): State<AppState>) -> Json<Vec<SettingEntry>> {
     Json(state.engine.settings().entries().collect())
 }
 
-async fn update(
-    State(state): State<AppState>,
-    input: Result<Json<Option<Vec<CaseInsensitive<SettingUpdate>>>>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
-    let values = required(input)?;
-    let values = values
+type Updates = Result<Json<Option<Vec<CaseInsensitive<SettingUpdate>>>>, JsonRejection>;
+
+fn updates(input: Updates) -> Result<Vec<(String, Option<String>)>, ApiError> {
+    Ok(required(input)?
         .into_iter()
         .filter_map(|CaseInsensitive(SettingUpdate { key, value })| {
-            key.map(|key| (key, value.as_ref().and_then(stored_text_from_json)))
+            let key = key?;
+            if matches!(key.as_str(), "Seeding:ApiKey" | "Seeding:Password") && value.is_none() {
+                return None;
+            }
+            Some((key, value.as_ref().and_then(stored_text_from_json)))
         })
-        .collect();
+        .collect())
+}
+
+async fn seeding(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let (pending, latest) = state.engine.seeding_status().await.map_err(internal)?;
+    Ok(Json(json!({"pending": pending, "latest": latest})))
+}
+
+async fn test_seeding(
+    State(state): State<AppState>,
+    input: Updates,
+) -> Result<StatusCode, ApiError> {
+    state
+        .engine
+        .test_seeding(&updates(input)?)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(StatusCode::OK)
+}
+
+async fn update(State(state): State<AppState>, input: Updates) -> Result<StatusCode, ApiError> {
+    let values = updates(input)?;
     state
         .engine
         .update_settings(values)
@@ -79,6 +106,7 @@ async fn update(
             EngineError::InvalidSetting(error) => {
                 ApiError::new(StatusCode::BAD_REQUEST, error.to_string())
             }
+            EngineError::Message(message) => ApiError::new(StatusCode::BAD_REQUEST, message),
             error => internal(error),
         })?;
     Ok(StatusCode::OK)
@@ -348,6 +376,48 @@ mod tests {
             .expect("settings reload");
         assert_eq!(settings.watch.path, None);
         assert!(!settings.provider.auto_import);
+        fixture.test.engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn outgoing_credentials_are_write_only_and_bound_to_the_endpoint() {
+        let fixture = Fixture::new().await;
+        let endpoint = "/Api/Settings";
+        let initial = json!([
+            {"key":"Seeding:ApiKey", "value":"private-value"},
+            {"key":"Seeding:Url", "value":"http://localhost:8080"}
+        ]);
+        assert_eq!(
+            fixture.send("PUT", endpoint, Some(initial)).await.status(),
+            StatusCode::OK
+        );
+        let entries = output(fixture.send("GET", endpoint, None).await).await;
+        assert!(!entries.to_string().contains("private-value"));
+        let changes = json!([{"key":"Seeding:ApiKey","value":null},{"key":"Seeding:Category","value":"upload"}]);
+        assert_eq!(
+            fixture.send("PUT", endpoint, Some(changes)).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            fixture.test.engine.settings().seeding.api_key,
+            "private-value"
+        );
+        let redirect = json!([{"key":"Seeding:Url","value":"http://elsewhere.invalid"}]);
+        for (method, url) in [("PUT", endpoint), ("POST", "/Api/Settings/TestSeeding")] {
+            assert_eq!(
+                fixture
+                    .send(method, url, Some(redirect.clone()))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let clear = json!([{"key":"Seeding:ApiKey","value":""}]);
+        assert_eq!(
+            fixture.send("PUT", endpoint, Some(clear)).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(fixture.test.engine.settings().seeding.api_key, "");
         fixture.test.engine.shutdown().await;
     }
 

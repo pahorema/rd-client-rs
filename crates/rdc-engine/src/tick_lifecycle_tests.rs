@@ -65,6 +65,83 @@ async fn wait_until<F: Fn() -> bool>(condition: F) {
 }
 
 #[tokio::test]
+async fn seeding_survives_immediate_import_provider_removal_and_restart() {
+    let seed_dir = tempfile::tempdir().expect("seed folder");
+    let fake = crate::testing::FakeDebridProvider::new(rdc_model::Provider::TorBox);
+    let factory = FakeDownloadFactory::new();
+    let mut options = fake.options();
+    options.download_factory = Some(Arc::new(factory.clone()));
+    let mut settings = rdc_model::settings::Settings::default();
+    settings.seeding.enabled = true;
+    settings.seeding.root = seed_dir.path().to_string_lossy().into_owned();
+    "http://localhost:8080".clone_into(&mut settings.seeding.url);
+    settings.provider.provider = rdc_model::Provider::TorBox;
+    "test".clone_into(&mut settings.provider.api_key);
+    let test = TestEngine::with_options(settings, fake, options)
+        .await
+        .expect("engine");
+    let torrent = add(
+        &test,
+        HASH,
+        "one",
+        &["episode.mkv"],
+        TorrentTemplate {
+            category: Some("sonarr".into()),
+            ..template()
+        },
+    )
+    .await;
+    test.engine.tick_once().await.expect("select");
+    test.engine.tick_once().await.expect("start");
+    finish(&test, &factory, 0, b"complete").await;
+    test.engine.tick_once().await.expect("complete");
+    let id = torrent.torrent_id;
+    assert!(current(&test, id).await.completed.is_some());
+    let source = &factory.requests()[0].local_path;
+    let library = test.tempdir.path().join("renamed.mkv");
+    fs::rename(source, &library).await.expect("import");
+    test.engine
+        .delete(
+            id,
+            DeleteOptions {
+                data: true,
+                local_files: true,
+                provider: true,
+            },
+        )
+        .await
+        .expect("Arr removal");
+    assert_eq!(provider_deletes(&test), 1);
+    test.engine.shutdown().await;
+    test.store.close().await;
+    let store = rdc_store::Store::open(test.tempdir.path().join("rd-client.db"))
+        .await
+        .expect("reopen");
+    let jobs = store.torrents().pending_seeds().await.expect("queue");
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].1, HASH);
+    let job = jobs[0].0;
+    let (source, is_file) = store
+        .torrents()
+        .seed_source(job)
+        .await
+        .expect("magnet retained");
+    assert!(!is_file);
+    assert_eq!(source, format!("magnet:?xt=urn:btih:{HASH}&dn=Example"));
+    let file = seed_dir
+        .path()
+        .join(job.to_string())
+        .join("source/Example/episode.mkv");
+    assert!(same_file::is_same_file(file, &library).expect("compare links"));
+    store.torrents().finish_seed(job).await.expect("retire");
+    assert_eq!(
+        store.torrents().pending_seeds().await.expect("queue"),
+        Vec::new()
+    );
+    assert_eq!(fs::read(library).await.expect("library"), b"complete");
+}
+
+#[tokio::test]
 async fn expired_delete_on_error_removes_the_torrent_with_provider_and_local_data() {
     let (test, _) = fixture().await;
     let torrent = add(

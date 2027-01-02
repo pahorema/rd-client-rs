@@ -5,7 +5,8 @@ use std::sync::LazyLock;
 use super::field::Leaf;
 use super::value::SettingKind;
 use super::{
-    DownloadClientSettings, GeneralSettings, ProviderSettings, TorrentDefaults, WatchSettings,
+    DownloadClientSettings, GeneralSettings, ProviderSettings, SeedingSettings, TorrentDefaults,
+    WatchSettings,
 };
 
 /// One entry of the settings catalogue: a group node or a stored setting.
@@ -128,6 +129,14 @@ const GROUPS: &[Group] = &[
         display_name: Some("Import Defaults"),
         description: None,
         leaves: TorrentDefaults::LEAVES,
+    },
+    Group {
+        key: "Seeding",
+        display_name: Some("Seeding"),
+        description: Some(
+            "Send local files to a separate qBittorrent 5.x instance using hardlinks. The connection is independent of RD Client’s incoming API.",
+        ),
+        leaves: SeedingSettings::LEAVES,
     },
 ];
 

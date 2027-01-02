@@ -66,7 +66,12 @@ impl Settings {
     pub fn entries(&self) -> impl Iterator<Item = SettingEntry> + '_ {
         catalogue().iter().map(|descriptor| SettingEntry {
             descriptor,
-            value: self.value(descriptor.key()),
+            // NULL means keep the stored secret. An explicit empty string clears it.
+            value: match descriptor.key() {
+                "Seeding:ApiKey" if !self.seeding.api_key.is_empty() => None,
+                "Seeding:Password" if !self.seeding.password.is_empty() => None,
+                key => self.value(key),
+            },
         })
     }
 }
