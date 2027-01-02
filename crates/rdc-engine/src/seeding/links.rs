@@ -12,7 +12,8 @@ use std::{
 /// Pin the actual output files before a media manager can move them. The category belongs
 /// to the local download root, not to the torrent's relative layout.
 pub(super) fn snapshot(root: &Path, torrent: &Torrent, dest: &Path) -> io::Result<()> {
-    directories(dest.parent().ok_or_else(unsafe_path)?, false)?;
+    directory(dest.parent().ok_or_else(unsafe_path)?)?;
+    directory(root)?;
     fs::create_dir(dest)?;
     let files = torrent.files();
     let mut linked = false;
@@ -24,7 +25,19 @@ pub(super) fn snapshot(root: &Path, torrent: &Torrent, dest: &Path) -> io::Resul
             output_location(root, torrent, &files, download).map_err(|_| unsafe_path())?;
         let relative = Path::new(&relative);
         check_relative(relative)?;
-        directories(local.parent().ok_or_else(unsafe_path)?, false)?;
+        let parent = local.parent().ok_or_else(unsafe_path)?;
+        let mut current = root.to_path_buf();
+        for part in parent
+            .strip_prefix(root)
+            .map_err(|_| unsafe_path())?
+            .components()
+        {
+            let Component::Normal(name) = part else {
+                return Err(unsafe_path());
+            };
+            current.push(name);
+            directory(&current)?;
+        }
         if !inspect(&local)?.is_file() {
             return Err(unsafe_path());
         }
@@ -40,11 +53,19 @@ pub(super) fn snapshot(root: &Path, torrent: &Torrent, dest: &Path) -> io::Resul
 /// Both trees are private to the job. A retry may find a partially linked layout, but
 /// every existing file must already be a hard link to the intended snapshot file.
 pub(super) fn materialize(source: &Path, files: &[File], dest: &Path) -> io::Result<usize> {
-    directories(source, false)?;
+    let workspace = source.parent().ok_or_else(unsafe_path)?;
+    if dest.parent() != Some(workspace) {
+        return Err(unsafe_path());
+    }
+    directory(workspace)?;
+    directory(source)?;
     let staged = inventory(source)?;
     let mut links = match_files(&staged, files)?;
     let count = links.len();
-    directories(dest, true)?;
+    match directory(dest) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(dest)?,
+        result => result?,
+    }
     for (name, _) in inventory(dest)? {
         let conflict = || io::Error::new(io::ErrorKind::AlreadyExists, "conflicting seed file");
         let from = links.remove(name.as_path()).ok_or_else(conflict)?;
@@ -104,23 +125,11 @@ fn inspect(path: &Path) -> io::Result<fs::Metadata> {
     Ok(metadata)
 }
 
-/// Check ancestors from the outside in: inspecting just the leaf follows linked parents.
-fn directories(path: &Path, create: bool) -> io::Result<()> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component);
-        match component {
-            Component::ParentDir => return Err(unsafe_path()),
-            Component::Normal(_) => match inspect(&current) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => return Err(unsafe_path()),
-                Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(&current)?;
-                }
-                Err(error) => return Err(error),
-            },
-            _ => {}
-        }
+/// Trust ancestors above configured roots (e.g. /var -> /private/var on macOS),
+/// but not symlinks at the root itself or anywhere in the downloaded tree.
+fn directory(path: &Path) -> io::Result<()> {
+    if !inspect(path)?.is_dir() {
+        return Err(unsafe_path());
     }
     Ok(())
 }
@@ -402,6 +411,31 @@ mod tests {
             assert!(materialize(&source, &files, &dest).is_err(), "{name:?}");
         }
         assert!(!dest.join("safe").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permits_an_alias_above_the_configured_root() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(temp.path(), &alias)?;
+        let root = alias.join("downloads");
+        fs::create_dir_all(root.join("Show"))?;
+        fs::write(root.join("Show/file"), b"data")?;
+        let torrent = Torrent {
+            rd_name: Some("Show".into()),
+            downloads: vec![completed("file")],
+            ..Torrent::default()
+        };
+        let source = root.join("source");
+        snapshot(&root, &torrent, &source)?;
+        let dest = root.join("dest");
+        assert_eq!(materialize(&source, &[file("file", 4)], &dest)?, 1);
+        assert!(same_file::is_same_file(
+            dest.join("file"),
+            root.join("Show/file")
+        )?);
         Ok(())
     }
 
