@@ -606,7 +606,7 @@ mod tests {
     fn retry_after_accepts_http_dates() {
         let mut headers = HeaderMap::new();
         let date = Timestamp::now() + jiff::SignedDuration::from_mins(10);
-        let text = jiff::fmt::rfc2822::to_string(&date.to_zoned(jiff::tz::TimeZone::UTC))
+        let text = jiff::fmt::rfc2822::to_string(&date.to_zoned_datetime(jiff::tz::TimeZone::UTC))
             .expect("formats");
         headers.insert(RETRY_AFTER, HeaderValue::from_str(&text).expect("header"));
 
