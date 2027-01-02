@@ -835,8 +835,7 @@ fn timestamp<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Timest
         text.parse::<Timestamp>().ok().or_else(|| {
             text.parse::<jiff::civil::DateTime>()
                 .ok()
-                .and_then(|date| date.to_zoned(jiff::tz::TimeZone::UTC).ok())
-                .map(|date| date.timestamp())
+                .and_then(|date| jiff::tz::Offset::UTC.to_timestamp(date).ok())
         })
     }))
 }
