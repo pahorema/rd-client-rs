@@ -19,9 +19,12 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY vendor ./vendor
 COPY --from=web /src/web/build ./web/build
+# The embedded web manifest can change independently of any Rust source.
+# Always re-embed it on a layer miss, retaining compiled dependencies.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p rdc-server \
+    cargo clean --release -p rdc-server --locked \
+    && cargo build --release --locked -p rdc-server \
     && install -D target/release/rd-client /out/rd-client
 
 FROM scratch AS binary

@@ -36,6 +36,40 @@ jobs:
     steps: &build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # GHA layer export does not include RUN --mount=type=cache. Tags normally
+      # hit the complete binary layer from main; avoid moving Cargo twice there.
+      - name: Cargo cache key
+        if: github.ref_type != 'tag'
+        id: cargo
+        run: |
+          echo "prefix=musl-v1-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Dockerfile') }}-" >> "$GITHUB_OUTPUT"
+          echo "deps=${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'vendor/**') }}" >> "$GITHUB_OUTPUT"
+      - name: Restore Cargo mounts (read only)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .buildkit-cache
+          key: ${{ steps.cargo.outputs.prefix }}${{ steps.cargo.outputs.deps }}
+          restore-keys: ${{ steps.cargo.outputs.prefix }}
+      - name: Cache Cargo mounts on main
+        id: mounts
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .buildkit-cache
+          key: ${{ steps.cargo.outputs.prefix }}${{ steps.cargo.outputs.deps }}
+          restore-keys: ${{ steps.cargo.outputs.prefix }}
+      - name: Restore Cargo registry and compiled dependencies in BuildKit
+        if: github.ref_type != 'tag'
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          cache-map: |
+            {
+              ".buildkit-cache/registry": "/usr/local/cargo/registry",
+              ".buildkit-cache/target": "/src/target"
+            }
+          utility-image: ghcr.io/containerd/busybox@sha256:52f73a0a43a16cf37cd0720c90887ce972fe60ee06a687ee71fb93a7ca601df7
+          skip-extraction: ${{ github.ref != 'refs/heads/main' || steps.mounts.outputs.cache-hit == 'true' }}
       - if: env.PUBLISH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -48,7 +82,7 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           cache-from: type=gha,scope=${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope={0},ignore-error=true', matrix.platform) || '' }}
           outputs: ${{ env.PUBLISH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
       - if: env.PUBLISH == 'true'
         run: |

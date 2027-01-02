@@ -1,0 +1,13 @@
+# Keep test assertions and the real password work factor. Optimize the hot
+# dependency code and the store where generic password routines are instantiated.
+[profile.test.package.sha2]
+opt-level = 3
+
+[profile.test.package.sha1]
+opt-level = 3
+
+[profile.test.package.digest]
+opt-level = 3
+
+[profile.test.package.rdc-store]
+opt-level = 1
